@@ -1,7 +1,8 @@
 'use client';
 import { useServerInspect } from '@/components/use-server-inspect';
 import { useMemo, useState } from 'react';
-import { jumpserver, jumpserverLoginUrl } from '@/lib/jumpserver';
+import jumpserver from '@/lib/jumpserver-assets.json';
+import { jumpserverLoginUrl } from '@/lib/jumpserver-link';
 import { instances, projectName } from '@/lib/ecs';
 import ecsSnapshot from '@/lib/ecs-snapshot.json';
 import { formatBeijingTime } from '@/lib/datetime';

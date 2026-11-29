@@ -50,8 +50,8 @@ class SettingsTests(unittest.TestCase):
         s.write(other/'version.json', {'id':'other', 'status':'ready'})
         s.write(self.data/'current.json', {'id':'other'})
         self.assertEqual(self.service.runtime_snapshot(current, 'snapshot.json'), original)
-        self.assertEqual(self.service.runtime_snapshot('other', 'snapshot.json')['apps'][0]['id'], 'new')
-        self.assertEqual(self.service.runtime_snapshot(current, 'dms-snapshot.json'), s.EMPTY_DMS)
+        self.assertEqual(json.loads(self.service.runtime_snapshot('other', 'snapshot.json'))['apps'][0]['id'], 'new')
+        self.assertEqual(json.loads(self.service.runtime_snapshot(current, 'dms-snapshot.json')), s.EMPTY_DMS)
         for identifier, name in [('../other', 'snapshot.json'), (current, '../secrets/cookies.json'), (current, 'version.json')]:
             with self.assertRaises(ValueError):
                 self.service.runtime_snapshot(identifier, name)
@@ -740,6 +740,61 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.service.status()['topology']['id'],second['id'])
         with self.assertRaises(ValueError):self.service.topology_file('../escape')
 
+    def test_collection_status_and_topology_summary_do_not_read_large_files(self):
+        self.topology_ready()
+        version = self.service.status()['current']['id']
+        self.service.job = {'id': version, 'kind': 'devops_app', 'status': 'running', 'phase': '采集'}
+        original = s.read
+
+        def read_small(path, *args):
+            self.assertNotIn(path.name, ('topology.json', 'snapshot.json', 'jumpserver-snapshot.json'))
+            return original(path, *args)
+
+        with patch.object(s, 'read', side_effect=read_small):
+            self.assertEqual(self.service.collection_job(version)['phase'], '采集')
+            self.assertEqual(self.service.topology_status()['stats']['nodeCount'], 1)
+        with self.assertRaises(ValueError):
+            self.service.collection_job('../escape')
+
+    def test_catalog_reuses_process_evidence_when_only_routes_change(self):
+        import shutil
+        from unittest.mock import Mock
+        initial = self.service.runtime_snapshot_manifest()['version']
+        original = self.data/'versions'/initial
+        jump = s.read(original/'jumpserver-snapshot.json')
+        jump['assets'][0]['inspection'] = {'processes':[{'pid':1}]}
+        s.write(original/'jumpserver-snapshot.json', jump)
+        store = Mock()
+        store.import_snapshot.return_value = {'id':'run-1', 'unchanged':True}
+        store.application_process_inputs.return_value = {
+            'runId':'run-1', 'rows':[], 'snapshotSha256':s.hashlib.sha256((original/'snapshot.json').read_bytes()).hexdigest(),
+        }
+        self.service.catalog_store = store
+        with patch('catalog_processes.build_process_observations', return_value={}) as build:
+            self.assertEqual(self.service.catalog_sync_once()['status'], 'ready')
+            for version, pid in [('route-only', 1), ('new-process', 2)]:
+                folder = self.data/'versions'/version
+                shutil.copytree(original, folder)
+                jump['assets'][0]['inspection'].update(nginxRoutes=[{'uri':f'/{version}'}], processes=[{'pid':pid}])
+                s.write(folder/'jumpserver-snapshot.json', jump)
+                s.write(self.data/'current.json', {'id':version})
+                self.assertEqual(self.service.catalog_sync_once()['status'], 'ready')
+                self.assertEqual(self.service.catalog_process_cache['version'], version)
+                self.assertEqual(build.call_count, 1 if pid == 1 else 2)
+
+    def test_jumpserver_asset_view_has_login_evidence_without_process_or_route_data(self):
+        version = self.service.runtime_snapshot_manifest()['version']
+        folder = self.data/'versions'/version
+        snapshot = s.read(folder/'jumpserver-snapshot.json')
+        snapshot['assets'][0]['inspection'] = {'loginStatus':'can_login', 'processes':[{'pid':1}],
+                                               'nginxRoutes':[{'uri':'/'}], 'configurationVersion':'archived'}
+        s.write(folder/'jumpserver-snapshot.json', snapshot)
+        assets = json.loads(self.service.runtime_snapshot(version, 'jumpserver-assets.json'))
+        routes = json.loads(self.service.runtime_snapshot(version, 'jumpserver-routes.json'))
+        self.assertEqual(assets['groups'], snapshot['groups'])
+        self.assertEqual(assets['assets'][0]['inspection'], {'loginStatus':'can_login'})
+        self.assertEqual(routes['assets'][0]['inspection'], {'nginxRoutes':[{'uri':'/'}], 'configurationVersion':'archived'})
+
     def test_nginx_export_pins_source_and_keeps_previous_files_on_retry_failure(self):
         version=s.read(self.data/'current.json')['id']
         self.assertIsNone(self.service.nginx_export_status()['result'])
@@ -794,7 +849,7 @@ class SettingsTests(unittest.TestCase):
         def run(command,**kwargs):
             calls.append(command);options.append(kwargs)
             return s.subprocess.CompletedProcess(command,0,json.dumps(payload),'')
-        with patch.object(s.subprocess,'run',side_effect=run):
+        with patch.object(self.service,'run_topology_query',side_effect=run):
             result=self.service.path_query({'kind':['domain'],'q':[' api.example.com '],'to':['APPLICATION'],'env':['test'],'maxDepth':['6']})
         self.assertEqual(result['topology']['id'],self.service.topology_status()['id'])
         self.assertEqual(result['result'],payload)
@@ -813,7 +868,7 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'尚未生成 Topology'):
             self.service.path_query({'kind':['domain'],'q':['api.example.com']})
         self.topology_ready()
-        with patch.object(s.subprocess,'run') as run:
+        with patch.object(self.service,'run_topology_query') as run:
             with self.assertRaisesRegex(ValueError,'kind'): self.service.path_query({'kind':['cluster'],'q':['x']})
             with self.assertRaisesRegex(ValueError,'q 必须是'): self.service.path_query({'kind':['domain'],'q':['  ']})
             with self.assertRaisesRegex(ValueError,'节点类型'): self.service.path_query({'kind':['domain'],'q':['x'],'to':['NOPE']})
@@ -825,7 +880,7 @@ class SettingsTests(unittest.TestCase):
         self.topology_ready()
         def run(command,**kwargs):
             return s.subprocess.CompletedProcess(command,1,'','boom: 路径查询失败')
-        with patch.object(s.subprocess,'run',side_effect=run):
+        with patch.object(self.service,'run_topology_query',side_effect=run):
             with self.assertRaisesRegex(ValueError,'boom'):
                 self.service.path_query({'kind':['host'],'q':['10.0.0.1']})
 
@@ -898,33 +953,32 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(activate.called,success)
                 self.assertEqual(self.service.job['status'],'succeeded' if success else 'failed')
 
-    def test_clb_sync_defers_ready_status_until_backend_swapped(self):
-        # Bug: Settings advertised CLB counts before the new backend could serve
-        # them. version.json must stay 'collecting' while activate() rebuilds,
-        # and only flip to 'ready' with counts after the swap succeeds.
-        previous=self.service.version(self.service.status()['current']['id'])
-        s.write(previous/'clb-snapshot.json',{'available':True,'collectedAt':'old','instances':[]})
-        s.write(previous/'nat-snapshot.json',{'available':True,'gateways':[]})
-        identifier='clb-defer'
-        folder=self.data/'versions'/identifier
-        s.write(folder/'version.json',{'id':identifier,'status':'collecting'})
-        self.service.job={'id':identifier,'kind':'clb','status':'running'}
-        def run(*args,**kwargs):
-            s.write(folder/'clb-snapshot.json',{'available':True,'collectedAt':'new','instances':[{'id':'lb'}]})
-            return type('Result',(),{'returncode':0})()
-        captured={}
-        def activate_snapshot(identifier):
-            # At this point the new backend hasn't started; version must still
-            # be collecting so the Settings version row doesn't leak counts.
-            captured['status']=s.read(folder/'version.json').get('status')
-            captured['counts']=s.read(folder/'version.json').get('counts')
-        with patch.object(s.subprocess,'run',side_effect=run),patch.object(self.service,'activate',side_effect=activate_snapshot):
-            self.service.work('clb',identifier)
-        self.assertEqual(captured['status'],'collecting')
-        self.assertIsNone(captured['counts'])
-        report=s.read(folder/'version.json')
-        self.assertEqual(report['status'],'ready')
-        self.assertEqual(report['counts']['clb'],1)
+    def test_clb_sync_activates_a_ready_version_without_rebuilding(self):
+        previous = self.service.version(self.service.status()['current']['id'])
+        s.write(previous/'clb-snapshot.json', {'available':True,'collectedAt':'old','instances':[]})
+        identifier = 'clb-new'
+        folder = self.data/'versions'/identifier
+        s.write(folder/'version.json', {'id':identifier,'status':'collecting'})
+        self.service.job = {'id':identifier,'kind':'clb','status':'running'}
+        backend = {'port':3101}
+        self.service.backend = backend
+
+        def collect(*args, **kwargs):
+            s.write(folder/'clb-snapshot.json', {'available':True,'collectedAt':'new','instances':[{'id':'lb'}]})
+            return type('Result', (), {'returncode':0})()
+
+        with patch.object(s.subprocess, 'run', side_effect=collect) as run, patch.object(self.service, 'launch') as launch:
+            self.service.work('clb', identifier)
+            run.assert_called_once()
+            launch.assert_not_called()
+        self.assertIs(self.service.backend, backend)
+        self.assertEqual(self.service.job['status'], 'succeeded')
+        self.assertEqual(self.service.runtime_snapshot_manifest()['version'], identifier)
+        self.assertEqual(s.read(folder/'version.json')['counts']['clb'], 1)
+        self.assertEqual(json.loads(self.service.runtime_snapshot(identifier, 'clb-snapshot.json'))['collectedAt'], 'new')
+        self.service.activate(previous.name)
+        self.assertEqual(self.service.runtime_snapshot_manifest()['version'], previous.name)
+        self.assertEqual(json.loads(self.service.runtime_snapshot(identifier, 'clb-snapshot.json'))['collectedAt'], 'new')
 
     def test_cookie_not_returned_and_blank_preserves(self):
         self.service.save_settings({'cookies':{'devops':'Cookie: private=secret'}})
@@ -1264,32 +1318,26 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(states['devops']['retryable'])
         self.assertNotIn('local_gitlab', states)
 
-    def test_activation_acquires_serialisation_lock(self):
-        identifier=self.service.status()['current']['id']
-        events=[]
-        class SpyLock:
-            def __enter__(self):events.append('enter')
-            def __exit__(self,*args):events.append('exit')
-        (self.app/'node_modules').mkdir()
-        with patch.object(s.subprocess,'run') as run,patch.object(self.service,'launch') as launch:
-            run.return_value.returncode=0
-            launch.return_value={'port':3101,'pid':1}
-            self.service.activate_lock=SpyLock()
-            self.service.activate(identifier)
-        self.assertEqual(events,['enter','exit'])
-
     def test_incomplete_group_coverage_rejected(self):
         s.write(self.app/'lib/jumpserver-snapshot.json',{'assets':[{'id':'server'}],'groups':[{'id':'g','assetIds':[]}]})
         with self.assertRaises(ValueError):s.validate(self.app/'lib')
 
-    def test_build_failure_leaves_current_unchanged(self):
-        current=s.read(self.data/'current.json')
-        (self.app/'node_modules').mkdir()
-        with patch.object(s.subprocess,'run') as run:
-            run.return_value.returncode=1
-            with self.assertRaises(ValueError):self.service.activate(current['id'])
-        self.assertEqual(s.read(self.data/'current.json'),current)
-        self.assertIsNone(self.service.backend)
+    def test_pointer_write_failure_preserves_the_active_version(self):
+        current = s.read(self.data/'current.json')
+        folder = self.data/'versions'/'new'
+        report = {'id':'new', 'status':'collecting'}
+        s.write(folder/'version.json', report)
+        original_write = s.write
+
+        def write(path, value):
+            if path == self.data/'current.json':
+                raise OSError('simulated write failure')
+            original_write(path, value)
+
+        with patch.object(s, 'write', side_effect=write), self.assertRaises(OSError):
+            self.service.activate('new', counts={'applications':1})
+        self.assertEqual(s.read(self.data/'current.json'), current)
+        self.assertEqual(s.read(folder/'version.json'), report)
 
     def test_restart_marks_interrupted_sync_failed(self):
         s.write(self.data/'job.json',{'id':'interrupted','status':'running','kind':'sync'})
@@ -1298,17 +1346,13 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(restored.job['status'],'failed')
         self.assertEqual(s.read(self.data/'versions/interrupted/version.json')['status'],'failed')
 
-    def test_activation_commits_only_after_healthy_launch(self):
-        identifier=self.service.status()['current']['id']
-        (self.app/'node_modules').mkdir()
-        with patch.object(s.subprocess,'run') as run,patch.object(self.service,'launch') as launch:
-            run.return_value.returncode=0
-            def fail(*args):
-                self.assertIsNone(self.service.backend)
-                raise ValueError('health failed')
-            launch.side_effect=fail
-            with self.assertRaises(ValueError):self.service.activate(identifier)
-        self.assertIsNone(self.service.backend)
+    def test_invalid_snapshot_never_becomes_current(self):
+        current = s.read(self.data/'current.json')
+        folder = self.data/'versions'/'corrupt'
+        s.write(folder/'version.json', {'id':'corrupt', 'status':'ready'})
+        with self.assertRaises(ValueError):
+            self.service.activate('corrupt')
+        self.assertEqual(s.read(self.data/'current.json'), current)
 
     def test_credentials_can_be_saved_while_a_job_is_running(self):
         # A failed or long sync must not block updating an expired Cookie:

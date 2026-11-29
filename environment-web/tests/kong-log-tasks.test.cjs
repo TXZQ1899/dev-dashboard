@@ -6,13 +6,13 @@ const ts = require('typescript');
 const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 
-function render(state, remote={}) {
+function render(state, remote={}, configSchedule=null) {
   let index=0;
   const sandbox={exports:{},require(id) {
-    if(id==='react') return {...React,useState:value=>{const n=index++;return [n===0 ? state : n===1 ? state?.config || null : n===6 ? remote : value,()=>{}]},useEffect:()=>{},useRef:value=>({current:value})};
+    if(id==='react') return {...React,useState:value=>{const n=index++;return [n===0 ? state : n===1 ? state?.config || null : n===6 ? remote : n===7 ? configSchedule : value,()=>{}]},useEffect:()=>{},useRef:value=>({current:value})};
     if(id==='react/jsx-runtime') return require(id);
     if(id==='next/link') return {__esModule:true,default:({children,...props})=>React.createElement('a',props,children)};
-    if(id==='@/app/page') return {Shell:({children})=>children};
+    if(id==='@/components/shell') return {Shell:({children})=>children};
     if(id==='@/components/ui/button') return {Button:({children,variant,...props})=>React.createElement('button',props,children)};
     if(id==='@/lib/datetime') return {formatBeijingTime:value=>value || '—'};
     return {};
@@ -20,6 +20,12 @@ function render(state, remote={}) {
   vm.runInNewContext(ts.transpileModule(fs.readFileSync('app/settings/tasks/page.tsx','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true}}).outputText,sandbox);
   return renderToStaticMarkup(React.createElement(sandbox.exports.default));
 }
+
+test('Kong configuration schedule shows gateway observation and failure',()=>{
+  const config={enabled:false,retentionMonths:2,rateBytesPerSecond:262144,intervalMinutes:30,minuteOffset:20};
+  const html=render({config,history:[],gateways:[]},{},{nextRunAt:'2026-11-29T15:30:00+08:00',gateways:[{environment:'TEST',ip:'10.179.2.144',status:'failed',message:'读取失败，保留旧缓存',observedAt:'2026-11-29T14:00:00+08:00'}]});
+  for(const value of ['Kong 配置缓存同步','每 30 分钟','10.179.2.144','读取失败，保留旧缓存','14:00','15:30']) assert.ok(html.includes(value),value);
+});
 
 test('scheduled Kong tasks show status, retention and cached file metadata',()=>{
   const config={enabled:true,retentionMonths:2,rateBytesPerSecond:262144,intervalMinutes:30,minuteOffset:20};

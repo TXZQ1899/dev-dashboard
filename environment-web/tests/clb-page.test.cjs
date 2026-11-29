@@ -8,7 +8,7 @@ const React=require('react');
 const {renderToStaticMarkup}=require('react-dom/server');
 function evaluate(file,requireModule){
  const sandbox={exports:{},require:requireModule};
- const source=fs.readFileSync(file,'utf8')+(file==='app/aliyun/clb/page.tsx'?'\nexport { DnsDomains };':'');
+ const source=fs.readFileSync(file,'utf8')+(file==='app/aliyun/clb/clb-view.tsx'?'\nexport { DnsDomains };':'');
  vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true}}).outputText,sandbox);
  return sandbox.exports;
 }
@@ -26,8 +26,8 @@ function render(view, fixture, resources={}){
  const datetimeLib=evaluate('lib/datetime.ts',()=>({}));
  const tenants=evaluate('lib/tenants.ts',()=>({}));
  const tenantFilter=evaluate('components/tenant-filter.tsx',id=>id==='@/lib/tenants'?tenants:require(id));
- const page=evaluate('app/aliyun/clb/page.tsx',id=>{
-  if(id==='react')return {...React,useEffect:()=>{},useState:initial=>[(stateIndex++===1&&resources.tenant)?resources.tenant:initial==='certificates'&&view?view:initial,()=>{}]};
+ const imports=id=>{
+  if(id==='react')return {...React,useEffect:()=>{},useState:initial=>[(stateIndex++===1&&resources.tenant)?resources.tenant:initial==='certificates'&&view?view:initial===undefined?resources.assets:initial,()=>{}]};
   if(id==='react/jsx-runtime')return require(id);
   if(id==='@/lib/clb')return cloud;
   if(id==='@/lib/dns-downstream')return downstream;
@@ -36,15 +36,17 @@ function render(view, fixture, resources={}){
   if(id==='@/lib/eip')return eip;
   if(id==='@/lib/nat')return nat;
   if(id==='@/lib/ecs')return {instances:resources.ecs || [],fetchedAt:'today'};
-  if(id==='@/lib/jumpserver')return {jumpserver:{assets:resources.assets || []}};
+  if(id==='@/lib/jumpserver-assets.json')return {assets:resources.assets || []};
+  if(id==='./clb-certificates')return evaluate('app/aliyun/clb/clb-certificates.tsx',imports);
   if(id==='@/lib/datetime')return datetimeLib;
   if(id==='@/lib/tenants')return tenants;
   if(id==='@/components/tenant-filter')return tenantFilter;
-  if(id==='@/app/page')return {Shell:({children})=>children};
+  if(id==='@/components/shell')return {Shell:({children})=>children};
   if(id.includes('input'))return {Input:()=>null};
   if(id.includes('button'))return {Button:({children})=>React.createElement('button',null,children)};
   return {};
- });
+ };
+ const page=evaluate('app/aliyun/clb/clb-view.tsx',imports);
  return renderToStaticMarkup(resources.dnsRows ? React.createElement(page.DnsDomains,{rows:resources.dnsRows,query:'',expanded:resources.expanded ?? Object.fromEntries(resources.dnsRows.map(row=>[row.record.id,true])),onQuery(){},onExpand(){},onCollapse(){},toggle(){}}) : React.createElement(page.default));
 }
 test('DNS view follows domain routes to the matching nginx host and keeps URI conditions',()=>{

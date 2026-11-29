@@ -1,6 +1,6 @@
 import inventory from './snapshot.json';
 import cloud from './ecs-snapshot.json';
-import jump from './jumpserver-snapshot.json';
+import jump from './jumpserver-assets.json';
 import repositories from './repositories.json';
 import clbSnapshot from './clb-snapshot.json';
 import eipSnapshot from './eip-snapshot.json';

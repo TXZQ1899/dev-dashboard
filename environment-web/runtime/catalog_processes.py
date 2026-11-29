@@ -1,7 +1,27 @@
 """Attach snapshot process observations to application deployment rows."""
 from application_check import ips, match_application
 from collections import defaultdict
+import hashlib
+import json
 
+
+
+def process_evidence_digest(assets):
+    """Fingerprint the process inputs, excluding Nginx routes and configuration archives."""
+    rows = []
+    for asset in assets:
+        inspection = asset.get('inspection') or {}
+        rows.append({
+            'ip': asset.get('ip'),
+            'checkedAt': inspection.get('checkedAt'),
+            'loginStatus': inspection.get('loginStatus'),
+            'processStatus': inspection.get('processStatus'),
+            'portStatus': inspection.get('portStatus'),
+            'processes': inspection.get('processes') or [],
+            'dockerInitPids': [row.get('initPid') for row in (inspection.get('docker') or {}).get('containers', [])],
+            'kubernetesPids': [row.get('pid') for row in (inspection.get('kubernetes') or {}).get('processes', [])],
+        })
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 def build_process_observations(rows, apps, assets):
     """Calculate once per refresh, keeping same-unit siblings together."""

@@ -455,9 +455,21 @@ def main():
                     raise ExportError('单应用采集未返回该应用数据')
                 # 只替换该应用，其他应用沿用当前版本快照，避免单应用采集覆盖全量数据。
                 snapshot = json.loads((folder / 'snapshot.json').read_text())
-                target = str(refreshed[0].get('id') or app_id)
+                target = str(refreshed[0].get('id') or '')
+                if target != app_id:
+                    raise ExportError('单应用采集返回的应用 ID 不匹配')
                 app = {k: v for k, v in refreshed[0].items() if k not in ('csvRows', 'complete', 'errors')}
-                snapshot['apps'] = [a for a in snapshot.get('apps', []) if str(a.get('id')) != target] + [app]
+                previous = next((item for item in snapshot.get('apps', []) if str(item.get('id')) == target), None)
+                def repository_inputs(item):
+                    return (item.get('name'), item.get('branch'), item.get('repository'),
+                            frozenset(row.get('repository') for rows in item.get('envs', {}).values() for row in rows))
+                if previous is None or repository_inputs(previous) != repository_inputs(app):
+                    from repository_associations import reconcile_application
+                    repositories = json.loads((folder / 'repositories.json').read_text())
+                    daily.save_json(folder / 'repositories.json', reconcile_application(repositories, app))
+                snapshot['apps'] = [app if str(item.get('id')) == target else item for item in snapshot.get('apps', [])]
+                if previous is None:
+                    snapshot['apps'].append(app)
                 snapshot['appRefreshedAt'] = {**(snapshot.get('appRefreshedAt') or {}), target: daily.now()}
                 daily.save_json(folder / 'snapshot.json', snapshot)
             else:

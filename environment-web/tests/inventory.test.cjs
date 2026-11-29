@@ -14,7 +14,14 @@ const output = ts.transpileModule(
     },
   },
 ).outputText;
-const sandbox = { URL, exports: {}, require: () => require('../lib/snapshot.json') };
+const environment = { exports: {} };
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../lib/environments.ts'), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS },
+}).outputText, environment);
+const sandbox = {
+  URL, exports: {},
+  require: (name) => name === './environments' ? environment.exports : require('../lib/snapshot.json'),
+};
 vm.runInNewContext(output, sandbox);
 const { info, apps, stats, singles } = sandbox.exports;
 test('duplicate static deployment is displayed once; distinct deployments and metadata remain', () => {

@@ -4,8 +4,8 @@
 .nat-mapping{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;overflow-wrap:anywhere}
 .nat-entry{border-bottom:1px solid #e5e9f0;padding-bottom:12px;margin-bottom:12px;overflow-wrap:anywhere}
 .clb-page .clb-group a,.clb-page .clb-clb-heading a{color:#175cd3;text-decoration:underline;text-underline-offset:3px}
-.clb-tabs button{border:0;background:transparent;color:#667085;cursor:pointer;border-radius:6px;padding:10px 18px;font-size:14px}
-.clb-tabs button:hover{background:#f2f4f7;color:#344054}
+.clb-tabs button,.clb-tabs a{border:0;background:transparent;color:#667085;cursor:pointer;border-radius:6px;padding:10px 18px;font-size:14px;text-decoration:none}
+.clb-tabs button:hover,.clb-tabs a:hover{background:#f2f4f7;color:#344054}
 .clb-tabs button.active{background:#e8f0fe;color:#175cd3;font-weight:600}
 .clb-clb-heading{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 12px;background:#eef4ff;border-radius:8px}
 .clb-clb-heading small{color:#667085}

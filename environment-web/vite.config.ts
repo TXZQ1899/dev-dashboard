@@ -2,6 +2,8 @@ import { sites } from '@openai/sites-vite-plugin';
 import tailwindcss from '@tailwindcss/postcss';
 import vinext from 'vinext';
 import { defineConfig } from 'vite';
+import { fileURLToPath } from 'node:url';
+import { runtimeSnapshotImports } from './runtime-snapshot-imports.mjs';
 import hostingConfig from './.openai/hosting.json';
 import { excludeJsonFromCommonjs } from './commonjs-json-guard.mjs';
 
@@ -51,6 +53,7 @@ export default defineConfig(async () => {
       ? { watch: { useFsEvents: false, usePolling: true } }
       : undefined,
     plugins: [
+      runtimeSnapshotImports(fileURLToPath(new URL('.', import.meta.url))),
       excludeJsonFromCommonjs(vinext()),
       sites(),
       cloudflare({

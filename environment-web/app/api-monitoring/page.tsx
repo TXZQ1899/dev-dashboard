@@ -1,36 +1,21 @@
 'use client';
 
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { strFromU8, unzipSync } from 'fflate';
-import { Shell } from '../page';
+import { Shell } from '@/components/shell';
 import { formatBeijingTime } from '@/lib/datetime';
 import { applicationGroups, classifyApplicationLists, domainGroups, endpointIps, environmentForRow, groupStats, sortApplicationDetails, validApi, type DeploymentEnvironment, type ProcessObservation } from '@/lib/api-monitoring.mjs';
 
-type Status = { sourceVersion: string; result: { sourceVersion: string; generatedAt: string; downloads: Record<string, string> } | null };
+type Status = { sourceVersion: string; result: { sourceVersion: string; generatedAt: string } | null };
+type MonitoringData = Status & {
+  backend?: Row[]; frontend?: Row[]; deployments?: DeploymentEnvironment[];
+  processes?: ProcessObservation[]; warnings?: string[];
+};
 type Row = Record<string, string>;
 type Lists = { backend: Row[]; frontend: Row[] };
 const columns = {
   backend: [['域名', '域名'], ['URI', 'URI'], ['后端URL', '后端URL'], ['服务IP+端口', '服务IP+端口'], ['应用匹配说明', '应用匹配说明'], ['应用ID', '应用ID'], ['应用名称', '应用名'], ['Nginx服务器IP', 'Nginx服务器IP'], ['Kong网关IP', 'Kong Admin']],
   frontend: [['域名', '域名'], ['URI', 'URI'], ['前端URL', '前端URL'], ['Nginx服务器IP', 'Nginx服务器IP'], ['部署目录', '本地部署目录']],
 } as const;
-
-function readSheet(bytes: Uint8Array, required: readonly (readonly [string, string])[], extra: string[] = []): Row[] {
-  const doc = new DOMParser().parseFromString(strFromU8(bytes), 'application/xml');
-  if (doc.querySelector('parsererror')) throw new Error('应用清单格式无法读取');
-  const rows = Array.from(doc.getElementsByTagName('row')).map(row => {
-    const cells: string[] = [];
-    for (const cell of Array.from(row.getElementsByTagName('c'))) {
-      const letters = cell.getAttribute('r')?.match(/^[A-Z]+/)?.[0];
-      if (!letters) continue;
-      const index = Array.from(letters).reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
-      cells[index] = cell.getElementsByTagName('t')[0]?.textContent ?? cell.getElementsByTagName('v')[0]?.textContent ?? '';
-    }
-    return cells;
-  });
-  const headers = rows.shift() ?? [];
-  if ([...required.map(([, key]) => key), ...extra].some(key => !headers.includes(key))) throw new Error('应用清单缺少必要的列，请重新生成导出文件');
-  return rows.map(cells => Object.fromEntries([...required.map(([, key]) => key), ...extra].map(key => [key, cells[headers.indexOf(key)] ?? ''])));
-}
 
 function gatewayIps(value: string) {
   return [...new Set(endpointIps(value))].join('、');
@@ -42,8 +27,7 @@ export default function ApiMonitoringPage() {
   const [error, setError] = useState('');
   const [tab, setTab] = useState<'backend' | 'frontend'>('backend');
   const [deployments, setDeployments] = useState<DeploymentEnvironment[]>([]);
-  const [environmentError, setEnvironmentError] = useState('');
-  const [processError, setProcessError] = useState('');
+  const [warnings, setWarnings] = useState<string[]>([]);
   const [movedCount, setMovedCount] = useState(0);
   const [groupBy, setGroupBy] = useState<'domain' | 'application'>('domain');
   const [category, setCategory] = useState<'valid' | 'invalid'>('valid');
@@ -54,31 +38,15 @@ export default function ApiMonitoringPage() {
     const controller = new AbortController();
     async function load() {
       try {
-        const response = await fetch('/api/settings/nginx-export', { cache: 'no-store', signal: controller.signal });
-        if (!response.ok) throw new Error('无法读取 Nginx 导出状态');
-        const data: Status = await response.json();
+        const response = await fetch('/api/api-monitoring/list', { cache: 'no-store', signal: controller.signal });
+        if (!response.ok) throw new Error('无法读取 API 监测清单');
+        const data: MonitoringData = await response.json();
         setStatus(data);
         if (!data.result) return;
-        try {
-          const envResponse = await fetch(`/api/api-monitoring/environments?version=${encodeURIComponent(data.result.sourceVersion)}`, { cache: 'no-store', signal: controller.signal });
-          if (!envResponse.ok) throw new Error();
-          const envData = await envResponse.json() as { sourceVersion: string; deployments: DeploymentEnvironment[] };
-          if (envData.sourceVersion !== data.result.sourceVersion || !Array.isArray(envData.deployments)) throw new Error();
-          setDeployments(envData.deployments);
-        } catch { if (!controller.signal.aborted) setEnvironmentError('环境信息读取失败，请刷新页面重试。'); }
-        let observations: ProcessObservation[] = [];
-        try {
-          const processResponse = await fetch(`/api/api-monitoring/processes?version=${encodeURIComponent(data.result.sourceVersion)}`, { cache: 'no-store', signal: controller.signal });
-          if (!processResponse.ok) throw new Error();
-          const processData = await processResponse.json() as { sourceVersion: string; endpoints: ProcessObservation[] };
-          if (processData.sourceVersion !== data.result.sourceVersion || !Array.isArray(processData.endpoints)) throw new Error();
-          observations = processData.endpoints;
-        } catch { if (!controller.signal.aborted) setProcessError('进程校验未完成，清单沿用原始导出分类；请刷新重试。'); }
-        const file = await fetch(data.result.downloads['nginx-applications.xlsx'], { cache: 'no-store', signal: controller.signal });
-        if (!file.ok) throw new Error('无法读取应用导出文件');
-        const zip = unzipSync(new Uint8Array(await file.arrayBuffer()));
-        if (!zip['xl/worksheets/sheet1.xml'] || !zip['xl/worksheets/sheet2.xml']) throw new Error('应用清单工作表缺失');
-        const classified = classifyApplicationLists(readSheet(zip['xl/worksheets/sheet1.xml'], columns.backend), readSheet(zip['xl/worksheets/sheet2.xml'], columns.frontend, ['静态文件服务器IP+端口']), observations);
+        if (!Array.isArray(data.backend) || !Array.isArray(data.frontend)) throw new Error('API 监测清单缺少必要数据');
+        setDeployments(data.deployments ?? []);
+        setWarnings(data.warnings ?? []);
+        const classified = classifyApplicationLists(data.backend, data.frontend, data.processes ?? []);
         setMovedCount(classified.moved);
         setLists(classified);
       } catch (err) {
@@ -111,12 +79,13 @@ export default function ApiMonitoringPage() {
     {error ? <section className="panel"><p role="alert">{error}</p></section> : !status ? <section className="panel"><p>正在读取应用清单…</p></section> : !status.result ? <section className="panel"><p>当前版本尚无 Nginx 应用导出，请先在 <a href="/settings#nginx-export-settings">Settings 生成导出文件</a>。</p></section> : !lists ? <section className="panel"><p>正在读取应用清单…</p></section> : <>
       <p>来源版本 {status.result.sourceVersion} · 生成时间 {formatBeijingTime(status.result.generatedAt, '—')}</p>
       {status.result.sourceVersion !== status.sourceVersion && <p role="status">当前采集版本 {status.sourceVersion} 暂无可用导出，正在展示之前版本的数据，可能不反映最新变化。</p>}
-      <p className="api-monitoring-hint">依据同版本监听进程校验，{movedCount} 条有效后端记录归入前端；归类只适用于页面，无法确认的记录保留原分类。{processError && ` ${processError}`}</p>
+      <p className="api-monitoring-hint">依据同版本监听进程校验，{movedCount} 条有效后端记录归入前端；归类只适用于页面，无法确认的记录保留原分类。</p>
+      {warnings.map(warning => <p key={warning} role="status">{warning}</p>)}
       <div className="api-monitoring-tabs" role="tablist" aria-label="应用类型">{(['frontend', 'backend'] as const).map(kind => <button key={kind} role="tab" aria-selected={tab === kind} className={tab === kind ? 'active' : ''} onClick={() => { setTab(kind); setPage(1); setExpanded({}); }}>{kind === 'frontend' ? '前端应用' : '后端应用'}（{lists[kind].length}）</button>)}</div>
       <section className="panel api-monitoring-list" role="tabpanel" aria-label={tab === 'frontend' ? '前端应用' : '后端应用'}>
         {tab === 'backend' && <div className="api-monitoring-categories" aria-label="API 分类">{(['valid', 'invalid'] as const).map(kind => <button key={kind} aria-pressed={category === kind} className={category === kind ? 'active' : ''} onClick={() => { setCategory(kind); setPage(1); setExpanded({}); }}>{kind === 'valid' ? `有效API（${validCount}）` : `无效API（${lists.backend.length - validCount}）`}</button>)}</div>}
         {tab === 'backend' && category === 'valid' && <div className="api-monitoring-categories" aria-label="归类方式">{(['domain', 'application'] as const).map(kind => <button key={kind} aria-pressed={groupBy === kind} className={groupBy === kind ? 'active' : ''} onClick={() => { setGroupBy(kind); setPage(1); setExpanded({}); }}>{kind === 'domain' ? '按域名' : '按应用'}</button>)}</div>}
-        {tab === 'backend' && <p className="api-monitoring-hint">环境基于同版本 DevOps 部署声明的 IP 和端口；未匹配应用时标为端点候选，匹配多个环境时显示待确认。{environmentError && ` ${environmentError}`}</p>}
+        {tab === 'backend' && <p className="api-monitoring-hint">环境基于同版本 DevOps 部署声明的 IP 和端口；未匹配应用时标为端点候选，匹配多个环境时显示待确认。</p>}
         <label>搜索 <input aria-label="搜索应用清单" value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} placeholder="搜索当前清单" /></label>
         {grouped ? <><p className="api-monitoring-hint">{byApplication ? '按应用 ID 分组；未匹配应用的按服务 IP 和端口分组。' : '按导出中的完整域名分组。'} URI 和服务器 IP 去重统计，未知地址不计入服务器数。{query.trim() && '统计仅包含搜索匹配的明细。'}</p><div className="api-monitoring-scroll"><table><thead><tr>{byApplication ? <><th>应用ID</th><th>应用名</th><th>域名数</th></> : <th>域名</th>}<th>URI 个数</th><th>{tab === 'frontend' ? '部署服务器数' : '后端服务器节点数'}</th>{tab === 'backend' && <><th>Nginx服务器数</th><th>Kong网关数</th></>}</tr></thead><tbody>{groups.slice((currentPage - 1) * 50, currentPage * 50).map(group => {
           const stats = groupStats(group.rows, tab);

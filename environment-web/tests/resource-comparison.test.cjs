@@ -9,14 +9,14 @@ const loadModule=path=>{
   const code=ts.transpileModule(fs.readFileSync(path,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;
   const scope={exports:{},require:name=>{
     if(name==='./datacenter-networks')return loadModule('lib/datacenter-networks.ts');
-    return snapshots[name.replace('./','')];
+    return snapshots[name.replace('./','').replace('jumpserver-assets.json','jumpserver-snapshot.json')];
   },URL};
   vm.runInNewContext(code,scope);
   return scope.exports;
 };
 const sandbox={exports:{},require:name=>{
   if(name==='./datacenter-networks')return loadModule('lib/datacenter-networks.ts');
-  return snapshots[name.replace('./','')];
+  return snapshots[name.replace('./','').replace('jumpserver-assets.json','jumpserver-snapshot.json')];
 },URL};
 vm.runInNewContext(compiled,sandbox);
 const c=sandbox.exports;

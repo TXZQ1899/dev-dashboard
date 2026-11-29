@@ -225,11 +225,11 @@ class EnvironmentCheckTests(unittest.TestCase):
             elif path.startswith('/routes?'): rows = [{'service':{'id':'s'}}]
             else: rows = [{'target':'192.0.2.1:8080'}]
             return io.BytesIO(json.dumps({'data':rows,'next':None}).encode())
-        with patch.dict(kong_scan.GATEWAYS, {'TEST':['good']}):
+        with patch.dict(kong_scan.GATEWAYS, {'TEST':['good']}), patch.object(kong_scan.time, 'sleep'):
             result = kong_scan.scan_kong('TEST', [('192.0.2.1','8080')], request)
         self.assertEqual(result['queried'], 0)
         self.assertEqual(result['matches'][0]['upstream']['name'], 'equity')
-        self.assertEqual(attempts['/upstreams/bad/targets?size=100'], 2)
+        self.assertEqual(attempts['/upstreams/bad/targets?size=100'], 3)
         self.assertEqual(attempts['/upstreams/ok/targets?size=100'], 2)
         self.assertTrue(any('other' in warning and 'URLError' in warning for warning in result['warnings']))
 
@@ -271,6 +271,24 @@ class EnvironmentCheckTests(unittest.TestCase):
             {'unitType':'MIDDLEWARE','unitName':'other','instances':[{'ip':'10.179.2.144'}]}, {'units':[]},
         ]
         with self.assertRaises(ValueError): self.service.kong_cache_scope(unit)
+
+    def test_kong_config_view_checks_instance_scope_and_returns_cached_fields(self):
+        runtime = Path(__file__).parent
+        sys.path.insert(0, str(runtime/'environment_inspection')); self.addCleanup(sys.path.remove, str(runtime/'environment_inspection'))
+        import kong_scan
+        unit = self.payload['unitId']
+        self.service.catalog_store = Mock()
+        self.service.catalog_store.read.side_effect = lambda **kw: ({'unitType':'MIDDLEWARE','unitName':'Kong','instances':[{'ip':'10.179.2.144'},{'ip':'10.58.16.5'}]} if 'unit_id' in kw else {'units':[{'id':unit,'appType':'Kong'}]})
+        cached = {'observedAt':'2026-11-29T10:00:00Z','config':{'services':[], 'routes':[], 'upstreams':[], 'targets':{}}}
+        with patch.object(kong_scan, 'read_cache', return_value=cached) as read_cache:
+            result = self.service.kong_config_view(unit, '10.58.16.5')
+            self.assertEqual(result['environment'], 'PRODUCT')
+            self.assertEqual(result['config'], cached['config'])
+            read_cache.assert_called_once_with('PRODUCT', '10.58.16.5')
+            with self.assertRaises(ValueError): self.service.kong_config_view(unit, '10.58.6.145')
+            with self.assertRaises(ValueError): self.service.kong_config_view(unit, '')
+        with patch.object(kong_scan, 'read_cache', return_value=None):
+            self.assertIsNone(self.service.kong_config_view(unit, '10.179.2.144')['config'])
 
     def test_kong_cache_reuses_complete_data_and_preserves_on_failed_refresh(self):
         runtime = Path(__file__).parent

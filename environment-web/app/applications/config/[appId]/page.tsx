@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { Shell } from '@/app/page';
+import { Shell } from '@/components/shell';
 import { SavedApplicationConfig } from './saved-application-config';
 
 export const metadata = { title: '应用配置 · EnvScope' };

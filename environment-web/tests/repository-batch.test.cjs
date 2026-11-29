@@ -5,7 +5,8 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const ts=require('typescript');
 function load(file,imports){const sandbox={exports:{},URL,require:imports};vm.runInNewContext(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,sandbox);return sandbox.exports;}
-const inventory=load('lib/inventory.ts',()=>({apps:[]}));
+const environments=load('lib/environments.ts');
+const inventory=load('lib/inventory.ts',name=>name==='./environments'?environments:{apps:[]});
 const {parseGitList,matchGitList,batchDetailCsv,gitKey}=load('lib/repository-batch.ts',()=>inventory);
 const repo={id:'r',name:'repo',url:'https://host/group/repo.git',groupId:'g',apps:[{id:'a',name:'App',branch:'main'}]};
 test('Markdown tables, blank rows and duplicate hrefs normalize without fuzzy matches',()=>{

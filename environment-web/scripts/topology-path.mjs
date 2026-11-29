@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import path from 'node:path';
 import process from 'node:process';
 import { NODE_TYPE_BY_KIND, buildGraphIndex, explorePaths } from '../lib/topology/path-explorer.ts';
@@ -97,10 +98,18 @@ async function resolveTopologyFile(explicit) {
   }
 }
 
-async function main() {
-  const { positional, options } = parseArgs(process.argv.slice(2));
+async function readGraphIndex(file) {
+  try {
+    return buildGraphIndex(JSON.parse(await readFile(file, 'utf8')));
+  } catch (error) {
+    throw usage(`Cannot read topology file ${file}: ${error.message}. Run "npm run topology" first or pass --file.`);
+  }
+}
+
+async function main(argv = process.argv.slice(2), emit = out, graphIndex = readGraphIndex) {
+  const { positional, options } = parseArgs(argv);
   if (options.help) {
-    for (const line of usage().lines) await out(line);
+    for (const line of usage().lines) await emit(line);
     return 0;
   }
   const chainMode = positional[0] === 'domain-chain';
@@ -126,14 +135,7 @@ async function main() {
   for (const target of targets) if (!NODE_TYPES.includes(target)) throw usage(`Unsupported target node type "${target}".`);
   if (!chainMode && !requestMode && targets.includes(NODE_TYPE_BY_KIND[kind])) throw usage(`Target type ${NODE_TYPE_BY_KIND[kind]} equals the entry kind ${kind}; nothing could be traversed.`);
 
-  let topology;
-  try {
-    topology = JSON.parse(await readFile(file, 'utf8'));
-  } catch (error) {
-    throw usage(`Cannot read topology file ${file}: ${error.message}. Run "npm run topology" first or pass --file.`);
-  }
-
-  const index = buildGraphIndex(topology);
+  const index = await graphIndex(file);
   if (requestMode) {
     let trace;
     try {
@@ -158,28 +160,28 @@ async function main() {
       throw usage(`Invalid request query "${query}": ${error.message}`);
     }
     if (options.json) {
-      await out(JSON.stringify(trace, null, 2));
+      await emit(JSON.stringify(trace, null, 2));
       return 0;
     }
-    for (const line of renderRequestTrace(trace)) await out(line);
+    for (const line of renderRequestTrace(trace)) await emit(line);
     return 0;
   }
   if (chainMode) {
     const chain = exploreDomainChain(index, { domain: query, environment: options.env });
     if (options.json) {
-      await out(JSON.stringify(chain, null, 2));
+      await emit(JSON.stringify(chain, null, 2));
       return 0;
     }
-    for (const line of renderDomainChain(chain)) await out(line);
+    for (const line of renderDomainChain(chain)) await emit(line);
     return 0;
   }
   if (nginxLocationMode) {
     const result = findNginxLocations(index, { uri: query, environment: options.env || null });
     if (options.json) {
-      await out(JSON.stringify(result, null, 2));
+      await emit(JSON.stringify(result, null, 2));
       return 0;
     }
-    for (const line of renderNginxLocation(result)) await out(line);
+    for (const line of renderNginxLocation(result)) await emit(line);
     return 0;
   }
   const result = explorePaths(index, {
@@ -192,32 +194,32 @@ async function main() {
   });
 
   if (options.json) {
-    await out(JSON.stringify(result, null, 2));
+    await emit(JSON.stringify(result, null, 2));
     return 0;
   }
 
   const { query: echo, resolution } = result;
-  await out(`Query      : ${echo.kind.toUpperCase()} "${echo.query}" -> ${echo.to.join('/')}${echo.environment ? ` (env=${echo.environment})` : ''}`);
-  await out(`Resolution : ${resolution.status} (${resolution.candidates.length} candidate${resolution.candidates.length === 1 ? '' : 's'}${resolution.candidates.length ? `: ${resolution.candidates.map(node => node.id).join(', ')}` : ''})`);
-  await out(`Status     : ${result.status}`);
-  await out(`Paths      : ${result.paths.length}`);
-  await out('');
+  await emit(`Query      : ${echo.kind.toUpperCase()} "${echo.query}" -> ${echo.to.join('/')}${echo.environment ? ` (env=${echo.environment})` : ''}`);
+  await emit(`Resolution : ${resolution.status} (${resolution.candidates.length} candidate${resolution.candidates.length === 1 ? '' : 's'}${resolution.candidates.length ? `: ${resolution.candidates.map(node => node.id).join(', ')}` : ''})`);
+  await emit(`Status     : ${result.status}`);
+  await emit(`Paths      : ${result.paths.length}`);
+  await emit('');
 
   for (const [position, found] of result.paths.entries()) {
-    await out(`Path ${position + 1}: ${found.length} edge(s), confidence ${found.confidence}${found.unresolved ? ', UNRESOLVED' : ''}, environments ${found.environments.join('/')}`);
-    await out(`  ${found.nodes[0].id} [${found.nodes[0].type}]`);
+    await emit(`Path ${position + 1}: ${found.length} edge(s), confidence ${found.confidence}${found.unresolved ? ', UNRESOLVED' : ''}, environments ${found.environments.join('/')}`);
+    await emit(`  ${found.nodes[0].id} [${found.nodes[0].type}]`);
     for (const step of found.steps) {
       const arrow = step.direction === 'forward' ? '->' : '<-';
-      await out(`  ${arrow} ${step.edge.type} (${step.edge.confidence}, ${step.edge.environment}, ${step.edge.evidence.length} evidence) ${step.to.id} [${step.to.type}]`);
+      await emit(`  ${arrow} ${step.edge.type} (${step.edge.confidence}, ${step.edge.environment}, ${step.edge.evidence.length} evidence) ${step.to.id} [${step.to.type}]`);
     }
-    await out('');
+    await emit('');
   }
 
   if (result.gaps.length) {
-    await out('Gaps:');
-    for (const gap of result.gaps) await out(`  - ${gap}`);
+    await emit('Gaps:');
+    for (const gap of result.gaps) await emit(`  - ${gap}`);
   }
-  if (result.reachableTypes.length) await out(`Reachable node types: ${result.reachableTypes.join(', ')}`);
+  if (result.reachableTypes.length) await emit(`Reachable node types: ${result.reachableTypes.join(', ')}`);
   return 0;
 }
 
@@ -652,8 +654,36 @@ function renderDomainChain(chain) {
   return lines;
 }
 
+async function worker() {
+  const requests = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let cached;
+  // Evict the graph when nobody is querying. Only immutable, ready topology
+  // paths from the Python service are sent to this private stdin protocol.
+  let idle;
+  for await (const line of requests) {
+    clearTimeout(idle);
+    try {
+      let result;
+      await main(JSON.parse(line), value => { result = JSON.parse(value); }, async file => {
+        if (cached?.file !== file) {
+          cached = undefined;
+          cached = { file, index: await readGraphIndex(file) };
+        }
+        return cached.index;
+      });
+      await out(JSON.stringify({ result }));
+    } catch (error) {
+      await out(JSON.stringify({ error: error?.lines?.[0] ?? 'Topology query failed' }));
+    } finally {
+      idle = setTimeout(() => requests.close(), 120_000).unref();
+    }
+  }
+  clearTimeout(idle);
+  process.stdin.pause();
+}
+
 try {
-  process.exitCode = await main();
+  process.exitCode = process.argv[2] === '--worker' ? await worker() : await main();
 } catch (error) {
   if (error && Array.isArray(error.lines)) {
     for (const line of error.lines) await err(line);

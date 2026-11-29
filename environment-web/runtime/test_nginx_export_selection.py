@@ -45,6 +45,29 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(select_export(self.data,'old')['sourceVersion'], 'old')
         self.assertIsNone(select_export(self.data,'missing'))
 
+    def test_structured_export_filters_labels_and_uses_export_version(self):
+        from runtime import service
+        from runtime.nginx_export_selection import monitoring_rows
+        folder = self.export('recent')
+        (self.data/'current.json').write_text(json.dumps({'id':'current'}))
+        snapshot = {'apps': [{'id':'1', 'port':80,
+                             'envs':{'PRODUCT':[{'ip':'192.0.2.1'}, {'ip':'192.0.2.2'}]}}]}
+        (self.data/'versions'/'recent'/'snapshot.json').write_text(json.dumps(snapshot))
+        (self.data/'versions'/'recent'/'jumpserver-snapshot.json').write_text(json.dumps({'assets':[]}))
+        (folder/'api-monitoring.json').write_text(json.dumps({
+            'schemaVersion':1, 'sourceVersion':'recent',
+            'backend':[{'服务IP+端口':'192.0.2.1:80'}], 'frontend':[],
+        }))
+        instance = service.Service.__new__(service.Service)
+        instance.lock = threading.RLock()
+        instance.nginx_export_job = None
+        with patch.object(service, 'DATA', self.data):
+            result = instance.api_monitoring_data()
+        self.assertEqual(result['sourceVersion'], 'current')
+        self.assertEqual(result['result']['sourceVersion'], 'recent')
+        self.assertEqual([row['ip'] for row in result['deployments']], ['192.0.2.1'])
+        self.assertEqual(monitoring_rows(folder, 'recent')['backend'][0]['服务IP+端口'], '192.0.2.1:80')
+
     def test_service_uses_fallback_snapshot_and_rejects_other_versions(self):
         from runtime import service
         self.export('old'); self.export('recent')

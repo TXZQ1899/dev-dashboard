@@ -29,7 +29,7 @@ function browser(tenant = '') {
     if(id.endsWith('/input'))return {Input:props=>React.createElement('input',props)};
     return {};
   }};
-  const compiled=ts.transpileModule(fs.readFileSync('app/aliyun/clb/page.tsx','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText;
+  const compiled=ts.transpileModule(fs.readFileSync('app/aliyun/clb/clb-view.tsx','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText;
   vm.runInNewContext(compiled+'\nexports.DnsBrowser=DnsBrowser;',sandbox);
   const props={tenant,rows:[{record,matches:[],eipMatches:[],resolutions:[],status:'未匹配当前 CLB IP'}],query:'',expanded:{},onQuery(){},onExpand(){},onCollapse(){},toggle(){}};
   function nodes(node){

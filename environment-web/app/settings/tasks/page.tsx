@@ -2,7 +2,7 @@
 /* oxlint-disable next/no-html-link-for-pages -- Native navigation avoids the deployed vinext client router failure. */
 
 import { useEffect, useRef, useState } from 'react';
-import { Shell } from '@/app/page';
+import { Shell } from '@/components/shell';
 import { formatBeijingTime } from '@/lib/datetime';
 import { Button } from '@/components/ui/button';
 
@@ -11,6 +11,8 @@ type FileItem = { name: string; kind: string; status: string; size?: number | nu
 type RemoteDirectory = { path: string; observedAt: string; total: number; errors: number; truncated: boolean; files: Array<{name:string;kind:string;size:number;mtimeNs:number}> };
 type Gateway = { ip: string; status?: string; message?: string; phase?: string; file?: string; offset?: number; totalBytes?: number; updatedAt?: string; lastSuccessfulAt?: string; deletedFiles?: number; deletedBytes?: number; segmentDeletedFiles?: number; segmentDeletedBytes?: number; segmentStatus?: string; segmentFile?: string; segmentError?: string; bytes?: number; backlog?: boolean; oneShot?: { status?: string; message?: string; downloadedBytes?: number; totalBytes?: number; updatedAt?: string; candidateName?: string }; files: FileItem[] };
 type State = { config: Config; gateways: Gateway[]; nextRunAt?: string | null; history: Array<Gateway>; schedulerError?: string };
+type ConfigSyncEntry = {environment:string;ip:string;status?:string;message?:string;errors?:string[];updatedAt?:string;observedAt?:string|null};
+type ConfigSchedule = { gateways: ConfigSyncEntry[]; history?: ConfigSyncEntry[]; nextRunAt:string; error?:string };
 const labels: Record<string,string> = { running:'运行中', complete:'已完成', partial:'部分完成', failed:'失败', interrupted:'已中断', idle:'已停用', available:'可用', missing:'缺失', unresolved:'待核查' };
 const time = (value?: string | null) => value ? formatBeijingTime(value, '—') : '—';
 const fileKinds: Record<string,string> = {active:'活动日志', archive:'原始归档', daily:'按日归档', file:'文件', directory:'目录', symlink:'符号链接', other:'其他'};
@@ -28,6 +30,7 @@ export default function ScheduledTasksPage() {
   const [busy,setBusy] = useState(false);
   const [selected,setSelected] = useState<Record<string,Record<string,string>>>({});
   const [remote,setRemote] = useState<Record<string,RemoteDirectory>>({});
+  const [configSchedule,setConfigSchedule] = useState<ConfigSchedule | null>(null);
   const revision=useRef(0);
   useEffect(() => {
     let live=true; let initialized=false;
@@ -42,7 +45,16 @@ export default function ScheduledTasksPage() {
       } catch (e) { if (live) setError(e instanceof Error ? e.message : '读取失败'); }
     }
     void refresh(); const timer=setInterval(refresh,4000);
-    return () => {live=false;clearInterval(timer);};
+    async function refreshConfig() {
+      try {
+        const response = await fetch('/api/settings/kong-config-schedule',{cache:'no-store'});
+        if (!response.ok) throw new Error('无法读取 Kong 配置同步状态');
+        const data = await response.json() as ConfigSchedule;
+        if (live) setConfigSchedule(data);
+      } catch (e) { if (live) setError(e instanceof Error ? e.message : '读取失败'); }
+    }
+    void refreshConfig(); const configTimer=setInterval(refreshConfig,4000);
+    return () => {live=false;clearInterval(timer);clearInterval(configTimer);};
   },[]);
   async function save() {
     if (!config) return;
@@ -83,6 +95,15 @@ export default function ScheduledTasksPage() {
   return <Shell active="settings"><main className="settings-page">
     <div className="page-heading"><div><h1>定时任务</h1><p><a href="/settings">返回 Settings</a></p></div></div>
     {error && <p role="alert" className="settings-error">{error}</p>}{message && <output>{message}</output>}
+    <section className="panel settings-panel"><h2>Kong 配置缓存同步</h2>
+      <p>每 30 分钟同步已配置网关的 Service、Route、Upstream 和 Target；部分查询失败时继续处理其他配置，并保留上次完整缓存。</p>
+      {configSchedule ? <>
+        {configSchedule.error && <p role="alert">{configSchedule.error}</p>}
+        <p>下次计划：{time(configSchedule.nextRunAt)}</p>
+        {configSchedule.gateways.map(gateway => <div key={`${gateway.environment}-${gateway.ip}`}><p>{gateway.environment} · {gateway.ip} · {labels[gateway.status || ''] || gateway.status || '待执行'} · {gateway.message || '—'} · 缓存观察时间 {time(gateway.observedAt)} · 更新 {time(gateway.updatedAt)}</p>{gateway.errors?.map((error,index) => <p key={index}>查询错误：{error}</p>)}</div>)}
+        {!!configSchedule.history?.length && <details><summary>最近配置同步错误记录</summary>{[...configSchedule.history].reverse().map((entry,index) => <div key={index}><p>{time(entry.updatedAt)} · {entry.environment} · {entry.ip} · {labels[entry.status || ''] || entry.status} · {entry.message}</p>{entry.errors?.map((error,errorIndex) => <p key={errorIndex}>{error}</p>)}</div>)}</details>}
+      </> : <p>正在读取配置同步状态…</p>}
+    </section>
     {!state || !config ? <p>正在读取任务…</p> : <>
       <section className="panel settings-panel"><h2>Kong AccessLog 同步</h2>
         {state.schedulerError && <p role="alert" className="settings-error">{state.schedulerError}</p>}

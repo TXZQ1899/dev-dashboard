@@ -3,6 +3,7 @@ import json
 import re
 import zipfile
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -42,6 +43,47 @@ def candidates(data, version):
     return [version] + [name for _, name in sorted(older, reverse=True)]
 
 
+def read_sheet(book, name, required):
+    info = book.getinfo('xl/worksheets/' + name)
+    if info.file_size > 64 * 1024 * 1024:
+        raise ValueError('导出工作表超过读取上限')
+    table = []
+    for row in ElementTree.fromstring(book.read(info)).iterfind('m:sheetData/m:row', NS):
+        cells = {}
+        for cell in row.findall('m:c', NS):
+            match = re.match(r'[A-Z]+', cell.get('r', ''))
+            if not match:
+                continue
+            text = ''.join(t.text or '' for t in cell.findall('.//m:t', NS))
+            cells[match[0]] = text or cell.findtext('m:v', default='', namespaces=NS)
+        table.append(cells)
+    if not table or not required.issubset(table[0].values()):
+        raise ValueError('导出工作表缺少必要的列')
+    headers = table[0]
+    return [{key: row.get(col, '') for col, key in headers.items()} for row in table[1:]]
+
+
+@lru_cache(maxsize=3)
+def _read_monitoring(path, _stamp, _size, version):
+    if path.suffix == '.json':
+        result = load_json(path)
+        if (result.get('schemaVersion') != 1 or result.get('sourceVersion') != version
+                or any(not isinstance(result.get(k), list) for k in ('backend', 'frontend'))):
+            raise ValueError('API 监测清单的来源或格式无效')
+        return result
+    with zipfile.ZipFile(path) as book:
+        return {'sourceVersion': version,
+                'backend': read_sheet(book, 'sheet1.xml', BACKEND_HEADERS),
+                'frontend': read_sheet(book, 'sheet2.xml', FRONTEND_HEADERS)}
+
+
+def monitoring_rows(folder, version):
+    structured = folder/'api-monitoring.json'
+    path = structured if structured.is_file() else folder/'nginx-applications.xlsx'
+    stat = path.stat()
+    return _read_monitoring(path, stat.st_mtime_ns, stat.st_size, version)
+
+
 def usable_export(data, version):
     data = Path(data)
     try:
@@ -55,16 +97,9 @@ def usable_export(data, version):
         path = parent/identifier
         saved = load_json(path/'manifest.json')
         if saved.get('id') != identifier or saved.get('sourceVersion') != version: return None
-        if not (path/'nginx-routes-full.csv').is_file(): return None
-        with zipfile.ZipFile(path/'nginx-applications.xlsx') as book:
-            for sheet in ('sheet1.xml', 'sheet2.xml'):
-                info = book.getinfo('xl/worksheets/'+sheet)
-                if info.file_size > 64*1024*1024: return None
-                root = ElementTree.fromstring(book.read(info))
-                row = root.find('.//m:sheetData/m:row', NS)
-                if row is None: return None
-                headers = {''.join(t.text or '' for t in c.findall('.//m:t', NS)) for c in row.findall('m:c', NS)}
-                if not (BACKEND_HEADERS if sheet == 'sheet1.xml' else FRONTEND_HEADERS).issubset(headers): return None
+        if not all((path/file).is_file() for file in ('nginx-routes-full.csv', 'nginx-applications.xlsx')):
+            return None
+        monitoring_rows(path, version)
         return manifest
     except (OSError, ValueError, TypeError, KeyError, AttributeError, zipfile.BadZipFile, ElementTree.ParseError):
         return None

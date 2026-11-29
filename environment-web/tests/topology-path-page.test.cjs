@@ -8,7 +8,7 @@ const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 
 const SOURCE = 'app/topology/page.tsx';
-const SHELL = 'app/page.tsx';
+const SHELL = 'components/shell.tsx';
 
 function renderPage() {
   const sandbox = {
@@ -17,7 +17,7 @@ function renderPage() {
       if (id === 'react')
         return { ...React, useState: (v) => [v, () => {}] };
       if (id === 'react/jsx-runtime') return require(id);
-      if (id === '@/app/page') return { Shell: ({ children }) => children };
+      if (id === '@/components/shell') return { Shell: ({ children }) => children };
       if (id === 'lucide-react') return new Proxy({}, { get: () => () => null });
       if (id.includes('input'))
         return { Input: (props) => React.createElement('input', props) };

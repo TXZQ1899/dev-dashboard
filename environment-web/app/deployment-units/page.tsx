@@ -1,4 +1,4 @@
-import { Shell } from '../page';
+import { Shell } from '@/components/shell';
 import DeploymentUnits from '../applications/deployment-units';
 
 export default function DeploymentUnitsPage() {

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,11 +26,15 @@ const files = {
     invalidProxyEndpoints: [exportFolder, 'invalid-proxy-endpoints.json', []],
   } : {}),
 };
+const inputHashes = {};
 const input = Object.fromEntries(await Promise.all(Object.entries(files).map(async ([key, [folder, name, fallback]]) => {
   try {
-    return [key, JSON.parse(await readFile(path.join(folder, name), 'utf8'))];
+    const raw = await readFile(path.join(folder, name));
+    inputHashes[name] = createHash('sha256').update(raw).digest('hex');
+    return [key, JSON.parse(raw)];
   } catch (error) {
     if (error.code !== 'ENOENT' || fallback === undefined) throw error;
+    inputHashes[name] = null;
     return [key, fallback];
   }
 })));
@@ -61,9 +66,23 @@ const workbook = createTwoSheetWorkbook(
     widths: [21,42,38,45,38,51,27,23,14,30,34,51,32,22,16,17,25,30,25,26,44,17,22,42,28,26,30,30,25,25,80,17,17,20,64,80,28,52,24,28] },
   { name: '前端应用清单', rows: [frontendHeaders, ...frontend], widths: [21,42,38,45,36,58,58,27] },
 );
+const toRecords = (headers, rows) => rows.map(row =>
+  Object.fromEntries(headers.map((key, index) => [key, String(row[index] ?? '')])),
+);
+const monitoring = {
+  schemaVersion: 1,
+  sourceVersion,
+  backend: toRecords(backendHeaders, backend.rows),
+  frontend: toRecords(frontendHeaders, frontend),
+};
 await Promise.all([
   writeFile(path.join(output, 'nginx-routes-full.csv'), csv([routeHeaders, ...routes]), { mode: 0o600 }),
   writeFile(path.join(output, 'nginx-applications.xlsx'), workbook, { mode: 0o600 }),
+  writeFile(path.join(output, 'api-monitoring.json'), JSON.stringify(monitoring), { mode: 0o600 }),
 ]);
 process.stdout.write(JSON.stringify({ routeRows: routes.length, frontendRows: frontend.length,
-  proxiedFrontendRows: backend.frontend.length, ...backend.counts }));
+  proxiedFrontendRows: backend.frontend.length, ...backend.counts,
+  inputs: { sha256: inputHashes, nginxArchiveVersions: [...new Set((input.jumpserver.assets ?? [])
+    .filter(asset => asset.inspection?.nginxRoutes?.length)
+    .map(asset => asset.inspection.configurationVersion || sourceVersion))].sort() },
+}));

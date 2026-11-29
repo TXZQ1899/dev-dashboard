@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Table, TableHeader, TableBody, TableHead, TableRow, TableCell } from '@/components/ui/table';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, DialogTrigger } from '@/components/ui/dialog';
-import { envs, labels } from '@/lib/inventory';
+import { envs, labels } from '@/lib/environments';
 import { formatBeijingTime } from '@/lib/datetime';
 import type { BusinessTab } from '@/lib/application-business';
 import { extractJvmFlags } from '@/lib/server-processes';
@@ -37,34 +37,6 @@ type JvmAdjustmentItem = {
   operator: string; note: string | null; source: string; createdAt: string;
 };
 type DevopsJvmResult = { token?: string; instances: { ip: string; resource: string; beforeXms: string; beforeXmx: string; afterXms: string; afterXmx: string; gcAdded: string[]; status?: string; error?: string; warning?: string }[] };
-
-type KongCacheState = { gateway: string; observedAt: string | null; job: {status: string; message: string} | null };
-function KongCachePanel({unitId}: {unitId: string}) {
-  const [state, setState] = useState<KongCacheState | null>(null);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    let live = true; let timer: ReturnType<typeof setTimeout>;
-    async function update() {
-      try {
-        const result = await readJson<KongCacheState>(await fetch(`/api/catalog/kong-cache?unitId=${encodeURIComponent(unitId)}`, {cache:'no-store'}));
-        if (live) { setState(result); setError(''); if (result.job?.status === 'running') timer = setTimeout(update, 2000); }
-      } catch (e) { if (live) setError(e instanceof Error ? e.message : '读取缓存失败'); }
-    }
-    void update(); return () => {live = false; clearTimeout(timer);};
-  }, [unitId, busy]);
-  async function refresh() {
-    setBusy(true);
-    try {
-      const result = await readJson<KongCacheState>(await fetch('/api/catalog/kong-cache/refresh', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({unitId})}));
-      setState(result); setError('');
-    } catch (e) { setError(e instanceof Error ? e.message : '刷新失败'); }
-    finally { setBusy(false); }
-  }
-  return <div className="check-note"><button type="button" className="catalog-config-button" disabled={busy || !state || state.job?.status === 'running'} onClick={refresh}>刷新 Kong 配置缓存</button>{' '}
-    {state && <span>{state.gateway} · {state.observedAt ? `缓存观察时间：${formatBeijingTime(state.observedAt)}` : '尚无缓存'}{state.job?.message ? ` · ${state.job.message}` : ''}</span>}{error && <span role="alert">{error}</span>}
-  </div>;
-}
 
 function EnvironmentJvmPanel({ unitId, environment, snapshotHash, application }: {
   unitId: string; environment: CatalogEnvironment; snapshotHash: string; application: boolean;
@@ -213,9 +185,9 @@ function EnvironmentJvmPanel({ unitId, environment, snapshotHash, application }:
   </span>;
 }
 
-function InstanceDetails({ unitId, environment, snapshotHash, includeHistory, onReload, application, cache, cacheKey }: {
+function InstanceDetails({ unitId, environment, snapshotHash, includeHistory, onReload, application, kong, cache, cacheKey }: {
   unitId: string; environment: CatalogEnvironment; snapshotHash: string;
-  includeHistory: boolean; onReload: () => void; application: boolean; cache: Map<string, CatalogInstance[]>; cacheKey: string;
+  includeHistory: boolean; onReload: () => void; application: boolean; kong: boolean; cache: Map<string, CatalogInstance[]>; cacheKey: string;
 }) {
   const [rows, setRows] = useState<CatalogInstance[] | null>(() => cache.get(cacheKey) ?? null);
   const [error, setError] = useState('');
@@ -243,6 +215,7 @@ function InstanceDetails({ unitId, environment, snapshotHash, includeHistory, on
       {application && <TableHead>实际端口</TableHead>}
       <TableHead>Git 分支</TableHead><TableHead>{application ? '部署 ID / 进程 ID' : '部署 ID / 配置 ID'}</TableHead>
       <TableHead>{application ? '进程启动时间' : '最后发布时间（Push In）'}</TableHead><TableHead>{application ? '进程运行时间' : '发布状态'}</TableHead>
+      {kong && <TableHead>配置</TableHead>}
     </TableRow></TableHeader>
     <TableBody>{rows.map((instance) => <TableRow key={instance.id}>
       <TableCell>{instance.attributes.componentRole === 'KIBANA' && <span>Kibana（配套服务） </span>}{instance.ip ? <a className="catalog-app-link" href={`/jumpserver?q=${encodeURIComponent(instance.ip)}&view=processes`}><code>{instance.ip}</code></a> : <><code>{instance.attributes.serviceEndpoints?.map((endpoint) => endpoint.address).join(', ') || '未提供'}</code>{!!instance.dmsIps?.length && <small title="DMS 登记的实例 IP，不代表已核实的物理主机">DMS 实例 IP：{instance.dmsIps.join(', ')}</small>}</>}</TableCell>
@@ -252,6 +225,7 @@ function InstanceDetails({ unitId, environment, snapshotHash, includeHistory, on
       <TableCell><code>{instance.attributes.deploy || '—'} / {application ? instance.processObservation?.pid ?? '—' : instance.attributes.config || '—'}</code></TableCell>
       <TableCell title={application ? `采集时间：${formatBeijingTime(instance.processObservation?.observedAt, '未知')}` : instance.attributes.publishTimeSource}>{application ? formatBeijingTime(instance.processObservation?.startedAt, '—') : instance.attributes.lastPublishedAt || '无记录'}</TableCell>
       <TableCell title={application ? '运行时间截至采集时刻' : undefined}>{application ? typeof instance.processObservation?.elapsedSeconds === 'number' && instance.processObservation.elapsedSeconds >= 0 ? `${Math.floor(instance.processObservation.elapsedSeconds / 86400)} 天` : '—' : instance.attributes.publishStatus || '未提供'}</TableCell>
+      {kong && <TableCell>{instance.ip && instance.presenceStatus === 'PRESENT' ? <a className="catalog-config-button" href={`/deployment-units/kong-config?unitId=${encodeURIComponent(unitId)}&gateway=${encodeURIComponent(instance.ip)}`} target="_blank" rel="noopener noreferrer">查看配置 ↗</a> : '—'}</TableCell>}
     </TableRow>)}</TableBody>
   </Table></div>;
 }
@@ -450,8 +424,7 @@ export default function DeploymentUnits() {
           </TableRow>
           {catalogEnvs.filter((env) => !loading && expanded === `${unit.id}:${env}`).map((env) => <TableRow key={env} className="expanded-row"><TableCell colSpan={9}>
             <div id={`catalog-${unit.id}:${env}`} className="catalog-instance-heading">{unit.name} / {catalogLabels[env]}{unit.unitType === 'APPLICATION' && env !== 'UNIDENTIFIED' && <a className="catalog-config-button" href={`/deployment-units/inspection?unitId=${encodeURIComponent(unit.id)}&environment=${encodeURIComponent(env)}`} target="_blank" rel="noopener noreferrer">一键巡检 ↗</a>}{unit.unitType === 'APPLICATION' && <EnvironmentJvmPanel key={`${unit.id}:${env}`} unitId={unit.id} environment={env as CatalogEnvironment} snapshotHash={result.source?.snapshotSha256 || ''} application />}</div>
-            {unit.appType === 'Kong' && env === 'UNIDENTIFIED' && <KongCachePanel unitId={unit.id} />}
-            <InstanceDetails key={`${result.source?.snapshotSha256}:${includeHistory}`} unitId={unit.id} environment={env} snapshotHash={result.source?.snapshotSha256 || ''} includeHistory={includeHistory} onReload={reload} application={unit.unitType === 'APPLICATION'} cache={instanceCache.current} cacheKey={JSON.stringify([unit.id, env, includeHistory, result.source?.runId, result.activeSnapshot.version, result.job.finishedAt])} />
+            <InstanceDetails key={`${result.source?.snapshotSha256}:${includeHistory}`} unitId={unit.id} environment={env} snapshotHash={result.source?.snapshotSha256 || ''} includeHistory={includeHistory} onReload={reload} application={unit.unitType === 'APPLICATION'} kong={unit.appType === 'Kong' && env === 'UNIDENTIFIED'} cache={instanceCache.current} cacheKey={JSON.stringify([unit.id, env, includeHistory, result.source?.runId, result.activeSnapshot.version, result.job.finishedAt])} />
           </TableCell></TableRow>)}
         </Fragment>)}
         {!loading && !result?.units.length && <TableRow><TableCell colSpan={9}><div className="empty-state"><Layers3 size={28} />

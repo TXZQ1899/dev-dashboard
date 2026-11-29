@@ -7,7 +7,7 @@ export type TenantResource = {
 export type TenantScope = { tenantId: string; tenantName: string; region: string; collectedAt: string | null };
 export type AliyunTenantSummary = { id: string; name: string; enabled?: boolean };
 export async function fetchAliyunTenants(): Promise<AliyunTenantSummary[]> {
-  const response = await fetch('/api/settings/state', { cache: 'no-store' });
+  const response = await fetch('/api/settings/tenant-summaries', { cache: 'no-store' });
   if (!response.ok) throw new Error('无法读取租户设置');
   const data = (await response.json()) as { aliyunTenants?: AliyunTenantSummary[] };
   return data.aliyunTenants ?? [];

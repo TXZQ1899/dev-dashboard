@@ -1,0 +1,14 @@
+.kong-config-page { max-width: 1440px; margin: 0 auto; padding: 28px; }
+.kong-config-page h1 { margin: 20px 0 12px; font-size: 28px; }
+.kong-config-page p { color: var(--muted-foreground, #64748b); margin: 12px 0; }
+.kong-config-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 24px 0 18px; border-bottom: 1px solid #dce3ec; }
+.kong-config-tabs button, .kong-config-pagination button { border: 1px solid #dce3ec; border-radius: 6px; background: transparent; padding: 8px 14px; cursor: pointer; }
+.kong-config-tabs button[aria-current="page"] { background: #164d8e; border-color: #164d8e; color: white; }
+.kong-config-search { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.kong-config-search input { width: min(460px, 100%); border: 1px solid #cbd5e1; border-radius: 6px; padding: 9px 12px; background: transparent; color: inherit; }
+.kong-config-table { overflow-x: auto; border: 1px solid #dce3ec; border-radius: 8px; }
+.kong-config-table table { width: 100%; border-collapse: collapse; text-align: left; }
+.kong-config-table th, .kong-config-table td { padding: 11px 14px; border-bottom: 1px solid #e5eaf0; overflow-wrap: anywhere; }
+.kong-config-table th { background: rgba(148, 163, 184, .12); font-weight: 600; }
+.kong-config-pagination { display: flex; gap: 8px; margin-top: 16px; }
+.kong-config-pagination button:disabled { opacity: .45; cursor: default; }

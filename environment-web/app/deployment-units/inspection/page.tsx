@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { Shell } from '@/app/page';
+import { Shell } from '@/components/shell';
 import { EnvironmentInspection } from '@/components/environment-inspection';
 
 export const metadata = { title: '环境巡检 · EnvScope' };

@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { Shell } from '@/app/page';
+import { Shell } from '@/components/shell';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { AlertTriangle, Network, Route, Search } from 'lucide-react';

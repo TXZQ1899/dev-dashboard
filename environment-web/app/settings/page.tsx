@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { Shell } from '@/app/page';
+import { Shell } from '@/components/shell';
 import { CollectionProgress } from '@/components/collection-progress';
 import { ApplicationConfigLog } from '@/components/application-config-log';
 import { ApplicationConfigResults, type ConfigExclusion } from '@/components/application-config-results';
@@ -113,23 +113,39 @@ export default function SettingsPage() {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   useEffect(() => {
-    let stopped = false,
-      first = true;
+    let stopped = false;
+    let pending = false;
+    let fullUpdatedAt = 0;
+    let revision = '';
+    function versionRevision(data: Pick<State, 'current' | 'job' | 'extraJobs'>) {
+      return JSON.stringify([data.current.id, [data.job, ...(data.extraJobs ?? [])].map(job => [job?.id, job?.status])]);
+    }
     async function refresh() {
+      if (pending) return;
+      pending = true;
       try {
-        const response = await fetch('/api/settings/state', {
-          cache: 'no-store',
-        });
+        if (fullUpdatedAt && Date.now() - fullUpdatedAt < 60_000) {
+          const response = await fetch('/api/settings/collection-progress', {cache:'no-store'});
+          if (!response.ok) throw new Error('无法读取采集进度，请稍后刷新');
+          const progress: Pick<State, 'current' | 'job' | 'extraJobs' | 'sourceStates'> = await response.json();
+          if (stopped) return;
+          if (revision === versionRevision(progress)) {
+            setState(previous => previous && {...previous, ...progress});
+            return;
+          }
+        }
+        const response = await fetch('/api/settings/state', {cache:'no-store'});
         if (!response.ok) throw new Error('无法读取设置，请稍后刷新');
         const data: State = await response.json();
         if (stopped) return;
+        if (!fullUpdatedAt) setSchedule(data.schedule);
         setState(data);
-        if (first) {
-          setSchedule(data.schedule);
-          first = false;
-        }
+        fullUpdatedAt = Date.now();
+        revision = versionRevision(data);
       } catch (e) {
         if (!stopped) setError(e instanceof Error ? e.message : '连接失败');
+      } finally {
+        pending = false;
       }
     }
     void refresh();
