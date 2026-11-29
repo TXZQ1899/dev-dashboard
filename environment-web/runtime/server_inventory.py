@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
 from kubernetes_inventory import collect_kubernetes_inventory
+from docker_process_listeners import collect_docker_process_listeners
 
 BASE = 'http://10.179.2.146:8080'
 
@@ -781,7 +782,7 @@ def static_target(alias, root, uri):
     return root.rstrip('/') + path
 
 
-def parse_nginx(dump):
+def parse_nginx(dump, include_locations=False):
     sections = re.split(r'(?m)^# configuration file (.+):\s*\n', dump)
     files = {sections[i]: sections[i+1] for i in range(1, len(sections)-1, 2)}
     if not files: raise ValueError('nginx -T 未返回配置文件')
@@ -818,7 +819,8 @@ def parse_nginx(dump):
     for args, context, _ in tree:
         if args[0] not in ('http','stream'): continue
         upstreams = {a[1]: [endpoint(v[0]) for v in values(c,'server') if v] for a,c,_ in context if a[0]=='upstream' and len(a)>1}
-        def visit(nodes, domains, listeners, uri, inherited=None, src=None, inherited_root=None, static_fallback=True, inherited_satisfy='all', conditional=False, inherited_access=()):
+        def visit(nodes, domains, listeners, uri, inherited=None, src=None, inherited_root=None, static_fallback=True, inherited_satisfy='all', conditional=False, inherited_access=(), location=None):
+            first_route = len(routes)
             satisfy = next((a[1] for a,c,p in nodes if a[0]=='satisfy' and len(a)==2), inherited_satisfy)
             own_access = [(a,p) for a,c,p in nodes if a[0] in ('allow','deny') and len(a)==2]
             access = own_access or inherited_access
@@ -843,11 +845,14 @@ def parse_nginx(dump):
                                    target=target, upstream=name, backends=backends, file=source, context=args[0]))
             if not blocked and not effective and static_fallback:
                 routes.append(dict(domains=domains,listen=listeners,uri=uri,directive='static/other',target=static_target(alias,effective_root,uri),upstream='',backends=[],file=src,context=args[0]))
+            if include_locations and location:
+                for route in routes[first_route:]:
+                    route['locationFile'], route['location'] = location
             for a,c,p in nodes:
-                if a[0]=='location': visit(c,domains,listeners,' '.join(a[1:]),effective,p,effective_root, inherited_satisfy=satisfy, conditional=conditional, inherited_access=access)
+                if a[0]=='location': visit(c,domains,listeners,' '.join(a[1:]),effective,p,effective_root, inherited_satisfy=satisfy, conditional=conditional, inherited_access=access, location=(p, ' '.join(a[1:])))
                 # if/limit_except are not routing contexts: capture only their own
                 # proxy directives; the parent block already emitted this uri's route.
-                elif a[0] in ('if','limit_except'): visit(c,domains,listeners,uri,None,p,effective_root,static_fallback=False, inherited_satisfy=satisfy, conditional=True, inherited_access=())
+                elif a[0] in ('if','limit_except'): visit(c,domains,listeners,uri,None,p,effective_root,static_fallback=False, inherited_satisfy=satisfy, conditional=True, inherited_access=(), location=location)
         for a,c,src in context:
             if a[0]=='server':
                 domains=[x for v in values(c,'server_name') for x in v]
@@ -857,7 +862,7 @@ def parse_nginx(dump):
     seen, unique = set(), []
     for r in routes:
         key = (tuple(r['listen']),tuple(r['domains']),r['uri'],r['directive'],r['target'],r['upstream'],
-               tuple((b['host'],b['port'],b['resolution']) for b in r['backends']),r['context'],r.get('file'))
+               tuple((b['host'],b['port'],b['resolution']) for b in r['backends']),r['context'],r.get('file'),r.get('locationFile'),r.get('location'))
         if key in seen: continue
         seen.add(key); unique.append(r)
     return unique, sorted(set(warnings))
@@ -908,9 +913,9 @@ class Terminal:
         pw = password if password is not None else self.password
         return self._elevate_sudo(pw, False)
 
-    def elevate_sudo_su(self):
-        """Try sudo su without prompting for or supplying a password."""
-        return self._elevate_sudo(None, True)
+    def elevate_sudo_su(self, password=None):
+        """Try sudo su; answer one sudo password prompt only when a password is supplied."""
+        return self._elevate_sudo(password, True)
 
     def _elevate_sudo(self, pw, sudo_su):
         rc, body = self.run('id -u', timeout=15)
@@ -918,7 +923,10 @@ class Terminal:
         token = 'SUDO'+uuid.uuid4().hex
         prompt = token+'_PASSWORD'
         has_password = bool(pw)
-        command = 'sudo -n su' if sudo_su else ('sudo -p '+shlex.quote(prompt)+' -i' if has_password else 'sudo -n -i')
+        if sudo_su:
+            command = 'sudo -p '+shlex.quote(prompt)+' su' if has_password else 'sudo -n su'
+        else:
+            command = 'sudo -p '+shlex.quote(prompt)+' -i' if has_password else 'sudo -n -i'
         label = 'sudo su' if sudo_su else 'sudo -i'
         self.send("printf '\\n%s%s\\n' "+token+" _BEGIN; "+command+"; r=$?; printf '\\n%s%s:%s\\n' "+token+" _EXIT \"$r\"\r")
         deadline=time.monotonic()+45; buf=''; supplied=False
@@ -1340,6 +1348,16 @@ def resolve_elevation(terminal, ip, folidev_pw, root_alt1, root_alt2, ip_map):
             status, reason = terminal.elevate(saved_pw)
         elif method == 'su' and saved_pw:
             status, reason = terminal.elevate_su(saved_pw)
+        elif method == 'sudo-su':
+            # Operator explicitly chose sudo su for this asset: retry it with the
+            # configured folidev password so hosts whose sudoers asks for a
+            # password still elevate. The password stays in settings instead of
+            # the map entry.
+            if not folidev_pw:
+                status, reason = 'denied', 'sudo su 需要 folidev 密码，未配置'
+            else:
+                status, reason = terminal.elevate_sudo_su(folidev_pw)
+                print(f'  [{ip}] sudo su 尝试 folidev 密码：{status} — {reason}', flush=True)
         else:
             status, reason = 'denied', '映射表方法未知或密码缺失'
         if status in ('root', 'passwordless', 'password'):
@@ -1435,6 +1453,7 @@ def inspect_asset(asset, accounts, cookie, folidev_pw, root_alt1, root_alt2, ip_
             if not elevated: result['warnings'].append('sudo 不可用，仅采集当前账号可见进程，完整性未确认')
             if malformed: result['warnings'].append(f'{malformed} 行进程无法解析')
             result['docker'] = collect_docker_inventory(terminal)
+            result['dockerProcessListeners'] = collect_docker_process_listeners(terminal, rows, result['docker']) if rc == 0 and elevated else {'status': 'not_collected', 'checked': 0, 'observed': 0}
             result['kubernetes'] = collect_kubernetes_inventory(terminal, rows) if rc == 0 else {'status': 'not_collected', 'processes': [], 'warnings': ['进程采集失败']}
             if not elevated and result['kubernetes']['status'] == 'complete':
                 result['kubernetes']['status'] = 'partial'

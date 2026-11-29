@@ -6,7 +6,7 @@ import { ApplicationConfigLog } from '@/components/application-config-log';
 import { ApplicationConfigResults, type ConfigExclusion } from '@/components/application-config-results';
 import { AliyunTenantSettings, type AliyunTenant } from '@/components/aliyun-tenant-settings';
 import { NginxExportSettings } from '@/components/nginx-export-settings';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
   Table,
@@ -296,6 +296,7 @@ export default function SettingsPage() {
         <div className="page-heading">
           <div>
             <h1>Settings</h1>
+            <p><a className={buttonVariants({ variant: 'outline' })} href="/settings/tasks">查看定时任务</a></p>
             <p>配置登录凭据、同步数据和管理历史版本。全量同步最多并行采集 3 个数据源，全部成功后启用；单独同步保留其他来源的原采集日期。</p>
           </div>
         </div>

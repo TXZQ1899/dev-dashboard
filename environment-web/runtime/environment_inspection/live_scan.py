@@ -89,7 +89,12 @@ def main():
                 checked = sample['processes'].get(process['pid'])
                 expected = next(t for t in targets if t['pid'] == process['pid'])
                 if not checked or checked.get('startTicks') != process['startTicks'] or checked.get('startedAt') != expected['startedAt']: raise ValueError('进程身份已变化')
-                emit('process', process=process)
+            except Exception as exc:
+                emit('warning', pid=process['pid'], message='目标进程身份核验失败：'+type(exc).__name__)
+                continue
+            emit('process', process=process)
+            if os.environ.get('ENVSCOPE_INSPECTION_LOGS', '1') != '1': continue
+            try:
                 scopes = []
                 try:
                     catalog = application_files.catalogue(terminal, checked, {'appName':name}, kind='log')

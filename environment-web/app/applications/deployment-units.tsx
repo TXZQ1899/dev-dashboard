@@ -11,6 +11,7 @@ import { envs, labels } from '@/lib/inventory';
 import { formatBeijingTime } from '@/lib/datetime';
 import type { BusinessTab } from '@/lib/application-business';
 import { extractJvmFlags } from '@/lib/server-processes';
+import { suggestGcLogPath } from '@/lib/jvm-gc-path';
 import {
   catalogNeedsPolling, configurationLabels, isHistoricalCatalog,
   type CatalogEnvironment, type CatalogInstance, type CatalogResult,
@@ -35,34 +36,53 @@ type JvmAdjustmentItem = {
   currentJvmConfig: string | null; xmsNew: string | null; xmxNew: string | null;
   operator: string; note: string | null; source: string; createdAt: string;
 };
+type DevopsJvmResult = { token?: string; instances: { ip: string; resource: string; beforeXms: string; beforeXmx: string; afterXms: string; afterXmx: string; gcAdded: string[]; status?: string; error?: string; warning?: string }[] };
 
-function mergeAdjustedFlags(adjustment: JvmAdjustmentItem | null, originalFlags: string): string {
-  if (!adjustment) return originalFlags;
-  const parts: string[] = [];
-  if (adjustment.xmsNew) parts.push(`-Xms${adjustment.xmsNew}`);
-  if (adjustment.xmxNew) parts.push(`-Xmx${adjustment.xmxNew}`);
-  // 用调整值覆盖原始；没调整的项（如 -Xmn -Xss）保留原始里的其他 flag
-  if (parts.length && originalFlags) {
-    const kept = originalFlags.split(/\s+/).filter((f) => f && !/^-Xm[xs]\d/i.test(f));
-    return [...parts, ...kept].join(' ');
+type KongCacheState = { gateway: string; observedAt: string | null; job: {status: string; message: string} | null };
+function KongCachePanel({unitId}: {unitId: string}) {
+  const [state, setState] = useState<KongCacheState | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true; let timer: ReturnType<typeof setTimeout>;
+    async function update() {
+      try {
+        const result = await readJson<KongCacheState>(await fetch(`/api/catalog/kong-cache?unitId=${encodeURIComponent(unitId)}`, {cache:'no-store'}));
+        if (live) { setState(result); setError(''); if (result.job?.status === 'running') timer = setTimeout(update, 2000); }
+      } catch (e) { if (live) setError(e instanceof Error ? e.message : '读取缓存失败'); }
+    }
+    void update(); return () => {live = false; clearTimeout(timer);};
+  }, [unitId, busy]);
+  async function refresh() {
+    setBusy(true);
+    try {
+      const result = await readJson<KongCacheState>(await fetch('/api/catalog/kong-cache/refresh', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({unitId})}));
+      setState(result); setError('');
+    } catch (e) { setError(e instanceof Error ? e.message : '刷新失败'); }
+    finally { setBusy(false); }
   }
-  if (parts.length) return parts.join(' ');
-  return originalFlags;
+  return <div className="check-note"><button type="button" className="catalog-config-button" disabled={busy || !state || state.job?.status === 'running'} onClick={refresh}>刷新 Kong 配置缓存</button>{' '}
+    {state && <span>{state.gateway} · {state.observedAt ? `缓存观察时间：${formatBeijingTime(state.observedAt)}` : '尚无缓存'}{state.job?.message ? ` · ${state.job.message}` : ''}</span>}{error && <span role="alert">{error}</span>}
+  </div>;
 }
 
-function EnvironmentJvmPanel({ unitId, environment, snapshotHash, application, onAdjusted }: {
-  unitId: string; environment: CatalogEnvironment; snapshotHash: string; application: boolean; onAdjusted: () => void;
+function EnvironmentJvmPanel({ unitId, environment, snapshotHash, application }: {
+  unitId: string; environment: CatalogEnvironment; snapshotHash: string; application: boolean;
 }) {
   const [originalFlags, setOriginalFlags] = useState('');
   const [adjustment, setAdjustment] = useState<JvmAdjustmentItem | null>(null);
   const [adjustments, setAdjustments] = useState<JvmAdjustmentItem[]>([]);
   const [configError, setConfigError] = useState('');
   const [adjError, setAdjError] = useState('');
-  const [adjustOpen, setAdjustOpen] = useState(false);
   const [xms, setXms] = useState('');
   const [xmx, setXmx] = useState('');
+  const [addGc, setAddGc] = useState(false);
+  const [gcLogPath, setGcLogPath] = useState('');
+  const [suggestedGcLogPath, setSuggestedGcLogPath] = useState('');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<DevopsJvmResult | null>(null);
+  const [result, setResult] = useState<DevopsJvmResult | null>(null);
 
   // 只对 APPLICATION 类型展示；非应用组件跳过
   useEffect(() => {
@@ -78,11 +98,17 @@ function EnvironmentJvmPanel({ unitId, environment, snapshotHash, application, o
         const firstFlags = body.instances
           .map((inst) => (inst.processObservation?.status === 'MATCHED' ? extractJvmFlags(inst.processObservation?.command || '') : ''))
           .find((f) => !!f) || '';
+        const commands = body.instances.filter((inst) => inst.processObservation?.status === 'MATCHED').map((inst) => inst.processObservation?.command || '');
+        setSuggestedGcLogPath(suggestGcLogPath(commands));
         setOriginalFlags(firstFlags); setConfigError('');
       })
       .catch((err) => { if (!controller.signal.aborted) setConfigError(err instanceof Error ? err.message : 'JVM 配置读取失败'); });
     return () => controller.abort();
   }, [unitId, environment, snapshotHash, application]);
+
+  useEffect(() => {
+    if (addGc && suggestedGcLogPath) setGcLogPath((current) => current || suggestedGcLogPath);
+  }, [addGc, suggestedGcLogPath]);
 
   // 并行 fetch 最近人工调整记录
   useEffect(() => {
@@ -94,27 +120,32 @@ function EnvironmentJvmPanel({ unitId, environment, snapshotHash, application, o
       .then((body) => { if (!controller.signal.aborted) { setAdjustments(body.items); setAdjustment(body.items[0] || null); setAdjError(''); } })
       .catch(() => { if (!controller.signal.aborted) setAdjError('历史调整加载失败'); });
     return () => controller.abort();
-  }, [unitId, environment, application, onAdjusted]);
+  }, [unitId, environment, application]);
 
-  const displayFlags = mergeAdjustedFlags(adjustment, originalFlags);
+  const displayFlags = originalFlags;
   const hasAdjustment = !!adjustment;
 
-  async function submit() {
-    if (!xms && !xmx) return;
+  async function submit(action: 'preview' | 'apply') {
+    if (!xms && !xmx && !addGc) return;
     setBusy(true);
     try {
-      const response = await fetch('/api/catalog/jvm-adjustments', {
+      const response = await fetch('/api/catalog/devops-jvm', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ instanceId: null, ip: null, unitId, environment, currentJvmConfig: originalFlags || null, xmsNew: xms || null, xmxNew: xmx || null, note: note || null, source: 'MANUAL' }),
+        body: JSON.stringify({ action, token: preview?.token, unitId, environment, xmsNew: xms || null, xmxNew: xmx || null, addGc, gcLogPath, note: note || null }),
       });
-      if (!response.ok) {
-        const body: { error?: string } = await response.json().catch(() => ({}));
-        throw new Error(body.error || '保存失败');
+      const body = await readJson<DevopsJvmResult>(response);
+      setAdjError('');
+      if (action === 'preview') { setPreview(body); setResult(null); }
+      else {
+        setResult(body); setPreview(null);
+        const params = new URLSearchParams({ unitId, environment, limit: '5' });
+        fetch(`/api/catalog/jvm-adjustments?${params}`, { cache: 'no-store' })
+          .then((r) => readJson<{ items: JvmAdjustmentItem[] }>(r))
+          .then((history) => { setAdjustments(history.items); setAdjustment(history.items[0] || null); })
+          .catch(() => setAdjError('更新结果已显示，但历史调整加载失败'));
       }
-      setXms(''); setXmx(''); setNote('');
-      onAdjusted();
     } catch (err) {
-      alert(err instanceof Error ? err.message : '提交失败');
+      setPreview(null); setAdjError(err instanceof Error ? err.message : '提交失败');
     } finally { setBusy(false); }
   }
 
@@ -122,26 +153,33 @@ function EnvironmentJvmPanel({ unitId, environment, snapshotHash, application, o
   return <span className="jvm-panel-inline">
     <span className="jvm-panel-label">JVM 配置：</span>
     {configError ? <span className="jvm-empty">—</span>
-      : !originalFlags && !hasAdjustment ? <span className="jvm-empty">未采集</span>
-      : <code className={`jvm-flags ${hasAdjustment ? 'jvm-flags-adjusted' : ''}`} title={hasAdjustment ? `已人工调整 · ${formatBeijingTime(adjustment!.createdAt, '—')} · 原始：${adjustment!.currentJvmConfig || '未采集'}` : '来自 JumpServer 采集'}>{displayFlags || '未采集'}</code>}
-    {hasAdjustment && <span className="jvm-adjust-tag">已调整</span>}
+      : !originalFlags ? <span className="jvm-empty">未采集</span>
+      : <code className="jvm-flags" title="来自 JumpServer 采集，可能不是当前状态">{displayFlags}</code>}
+    {hasAdjustment && <span className="jvm-adjust-tag">有调整记录</span>}
 
     <Dialog>
-      <DialogTrigger render={<Button variant="outline" size="sm" className="jvm-adjust-trigger" title="提交一条 JVM 参数调整记录（仅留档）"><Settings2 size={13} /> 调整 JVM 参数</Button>} />
-      <DialogContent className="sm:max-w-md jvm-adjust-dialog">
+      <DialogTrigger render={<Button variant="outline" size="sm" className="jvm-adjust-trigger"><Settings2 size={13} /> 调整 JVM 参数</Button>} />
+      <DialogContent className="jvm-adjust-dialog">
         <DialogHeader>
           <DialogTitle>调整 JVM 参数</DialogTitle>
-          <DialogDescription>{catalogLabels[environment]}环境 · 调整记录仅用于留档，不会实际修改进程启动参数。</DialogDescription>
+          <DialogDescription>{catalogLabels[environment]}环境 · 更新 DevOps 中该应用的全部实例配置，重新部署后生效。</DialogDescription>
         </DialogHeader>
+        <div className="jvm-adjust-layout">
+        <div className="jvm-adjust-inputs">
         <div className="jvm-adjust-form">
           <p className="check-note">JumpServer 采集的 JVM 配置：<code className="jvm-current">{originalFlags || '未采集（非 Java 或进程未匹配）'}</code></p>
           {hasAdjustment && <p className="check-note">最近已有人工调整：<code className="jvm-current">{adjustment!.xmsNew ? `-Xms${adjustment!.xmsNew}` : ''} {adjustment!.xmxNew ? `-Xmx${adjustment!.xmxNew}` : ''}</code> · {formatBeijingTime(adjustment!.createdAt, '—')}{adjustment!.note && ` · ${adjustment!.note}`}</p>}
           <label className="jvm-adjust-field"><span>新 Xms（如 512M / 4G）</span>
-            <Input placeholder="留空表示不调整此项" value={xms} onChange={(e) => setXms(e.target.value.trim())} disabled={busy} />
+            <Input placeholder="留空表示不调整此项" value={xms} onChange={(e) => { setXms(e.target.value.trim()); setPreview(null); setResult(null); }} disabled={busy} />
           </label>
           <label className="jvm-adjust-field"><span>新 Xmx（如 2G / 8G）</span>
-            <Input placeholder="留空表示不调整此项" value={xmx} onChange={(e) => setXmx(e.target.value.trim())} disabled={busy} />
+            <Input placeholder="留空表示不调整此项" value={xmx} onChange={(e) => { setXmx(e.target.value.trim()); setPreview(null); setResult(null); }} disabled={busy} />
           </label>
+          <label><input type="checkbox" checked={addGc} disabled={busy} onChange={(e) => { setAddGc(e.target.checked); if (e.target.checked && !gcLogPath && suggestedGcLogPath) setGcLogPath(suggestedGcLogPath); setPreview(null); setResult(null); }} /> 添加 GC 辅助参数（Java 8）</label>
+          {addGc && <label className="jvm-adjust-field"><span>GC 日志文件绝对路径</span>
+            <Input placeholder="例如 /应用日志目录/gc.log" value={gcLogPath} onChange={(e) => { setGcLogPath(e.target.value.trim()); setPreview(null); setResult(null); }} disabled={busy} />
+            <small>{suggestedGcLogPath ? '按已识别的 JAR 路径推测，未采集实例的路径尚未验证。' : '未识别到 JAR 路径或已识别路径不一致，请填写。'}各实例目录须已存在且可写；启用 GC 详情、时间戳、停顿时间与 10 × 20M 日志轮转。已有参数保留；冲突时停止。</small>
+          </label>}
           <label className="jvm-adjust-field"><span>备注（可选）</span>
             <Textarea rows={2} placeholder="调整原因 / 目标 / 审批人等" value={note} onChange={(e) => setNote(e.target.value)} disabled={busy} />
           </label>
@@ -158,8 +196,17 @@ function EnvironmentJvmPanel({ unitId, environment, snapshotHash, application, o
           </ul>
         </details>}
         {adjError && <p className="check-error">{adjError}</p>}
+        </div>
+        <section className="jvm-adjust-preview" aria-label={result ? '更新结果' : 'DevOps 变更预览'}>
+          <div className="jvm-history"><strong>{result ? '更新结果' : 'DevOps 变更预览'}</strong>
+          {(preview || result) ? <ul>
+            {(result || preview)!.instances.map((i) => <li key={i.resource}><span>{i.ip} · 实例 {i.resource}</span><code>{i.beforeXms}/{i.beforeXmx} → {i.afterXms}/{i.afterXmx}</code>{i.gcAdded.length > 0 && <small>追加：{i.gcAdded.join(' ')}</small>}{i.status && <small>{i.status === 'updated' ? '已更新，待重新部署' : i.status === 'unchanged' ? '无需修改' : i.status === 'not_attempted' ? '未尝试' : '结果待核实'}{i.error && `：${i.error}`}{i.warning && `：${i.warning}`}</small>}</li>)}
+          </ul> : <p className="jvm-preview-empty">填写参数后点击“预览 DevOps 变更”，各实例的配置将在这里显示。</p>}
+          </div>
+        </section>
+        </div>
         <DialogFooter showCloseButton>
-          <Button onClick={() => void submit()} disabled={busy || (!xms && !xmx)}>{busy ? '保存中…' : '保存调整记录'}</Button>
+          <Button onClick={() => void submit(preview ? 'apply' : 'preview')} disabled={busy || (!xms && !xmx && !addGc) || (addGc && !gcLogPath)}>{busy ? '处理中…' : preview ? '更新 DevOps 配置' : '预览 DevOps 变更'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -226,7 +273,6 @@ export default function DeploymentUnits() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [configIds, setConfigIds] = useState<Set<string>>(new Set());
   const [configError, setConfigError] = useState('');
-  const [jvmAdjustedKey, setJvmAdjustedKey] = useState(0);
   const today = new Date().toISOString().slice(0, 10);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportEnv, setExportEnv] = useState('PRODUCT');
@@ -343,7 +389,7 @@ export default function DeploymentUnits() {
         <Button variant="outline" size="sm" onClick={reload} disabled={loading}>刷新列表</Button>
         <Dialog open={exportOpen} onOpenChange={setExportOpen}>
           <DialogTrigger render={<Button variant="outline" size="sm"><Download size={13} /> 导出 JVM 参数调整记录</Button>} />
-          <DialogContent className="sm:max-w-md">
+          <DialogContent className="sm:max-w-md jvm-export-dialog">
             <DialogHeader>
               <DialogTitle>导出 JVM 参数调整记录</DialogTitle>
               <DialogDescription>导出指定环境和日期区间内，每个应用（部署单元）最后一次的 JVM 参数调整记录。</DialogDescription>
@@ -403,7 +449,8 @@ export default function DeploymentUnits() {
             })}
           </TableRow>
           {catalogEnvs.filter((env) => !loading && expanded === `${unit.id}:${env}`).map((env) => <TableRow key={env} className="expanded-row"><TableCell colSpan={9}>
-            <div id={`catalog-${unit.id}:${env}`} className="catalog-instance-heading">{unit.name} / {catalogLabels[env]}{unit.unitType === 'APPLICATION' && env !== 'UNIDENTIFIED' && <a className="catalog-config-button" href={`/deployment-units/inspection?unitId=${encodeURIComponent(unit.id)}&environment=${encodeURIComponent(env)}`} target="_blank" rel="noopener noreferrer">一键巡检 ↗</a>}{unit.unitType === 'APPLICATION' && <EnvironmentJvmPanel key={`${unit.id}:${env}:${jvmAdjustedKey}`} unitId={unit.id} environment={env as CatalogEnvironment} snapshotHash={result.source?.snapshotSha256 || ''} application onAdjusted={() => setJvmAdjustedKey((k) => k + 1)} />}</div>
+            <div id={`catalog-${unit.id}:${env}`} className="catalog-instance-heading">{unit.name} / {catalogLabels[env]}{unit.unitType === 'APPLICATION' && env !== 'UNIDENTIFIED' && <a className="catalog-config-button" href={`/deployment-units/inspection?unitId=${encodeURIComponent(unit.id)}&environment=${encodeURIComponent(env)}`} target="_blank" rel="noopener noreferrer">一键巡检 ↗</a>}{unit.unitType === 'APPLICATION' && <EnvironmentJvmPanel key={`${unit.id}:${env}`} unitId={unit.id} environment={env as CatalogEnvironment} snapshotHash={result.source?.snapshotSha256 || ''} application />}</div>
+            {unit.appType === 'Kong' && env === 'UNIDENTIFIED' && <KongCachePanel unitId={unit.id} />}
             <InstanceDetails key={`${result.source?.snapshotSha256}:${includeHistory}`} unitId={unit.id} environment={env} snapshotHash={result.source?.snapshotSha256 || ''} includeHistory={includeHistory} onReload={reload} application={unit.unitType === 'APPLICATION'} cache={instanceCache.current} cacheKey={JSON.stringify([unit.id, env, includeHistory, result.source?.runId, result.activeSnapshot.version, result.job.finishedAt])} />
           </TableCell></TableRow>)}
         </Fragment>)}

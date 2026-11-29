@@ -18,6 +18,7 @@ def scan_nginx(data, folder, snapshot, endpoints):
     from server_inventory import parse_nginx
     assets = {str(a.get('id')): a for a in snapshot.get('assets', [])}
     sources = []
+    servers = set()
     errors, warnings, rows = [], [], []
     archive_dir = folder/'nginx-configs'
     if archive_dir.is_dir():
@@ -26,6 +27,10 @@ def scan_nginx(data, folder, snapshot, endpoints):
                 archive = read(path)
                 files = [(f.get('path', ''), f.get('content', '')) for f in archive.get('files', []) if isinstance(f.get('content'), str) and f.get('path')]
                 asset = assets.get(str(archive.get('assetId')), {})
+                if files:
+                    identity = str(archive.get('assetId') or asset.get('ip') or '')
+                    if identity: servers.add('asset:'+identity if archive.get('assetId') else 'ip:'+identity)
+                    else: warnings.append('归档配置的服务器身份未知 '+path.name)
                 sources.append((asset.get('ip',''), archive.get('collectedAt',''), '快照归档/'+path.name, files, ''))
             except (OSError, ValueError, TypeError) as exc:
                 errors.append('读取归档失败 '+path.name+'：'+type(exc).__name__)
@@ -45,21 +50,21 @@ def scan_nginx(data, folder, snapshot, endpoints):
                         try: files.append(('/'+path.relative_to(root).as_posix(),path.read_text(encoding='utf-8',errors='replace')))
                         except OSError as exc: errors.append('配置读取失败 '+group.name+': '+type(exc).__name__)
                 sources.append((manifest.get('ip',''),manifest.get('finishedAt',''),'下载配置/'+group.name,files,manifest.get('configPath','')))
+                if files:
+                    ip = manifest.get('ip') or ''
+                    matches = [a for a in snapshot.get('assets', []) if a.get('ip') == ip and ip]
+                    if len(matches) == 1 and matches[0].get('id'): servers.add('asset:'+str(matches[0]['id']))
+                    elif ip: servers.add('ip:'+ip)
+                    else: warnings.append('下载配置的服务器身份未知 '+group.name)
             except (OSError, ValueError, TypeError) as exc:
                 errors.append('配置清单读取失败 '+group.name+'：'+type(exc).__name__)
     if not archive_dir.is_dir() and not download.is_dir(): errors.append('没有已下载的 Nginx 配置目录')
     for server, observed, source, files, main_path in sources:
         if not files: continue
-        # A literal endpoint cannot be expanded to a route if it does not
-        # occur in any file in this configuration set. Hostname/variable
-        # targets remain explicitly outside this scan's matching scope.
-        if not any(re.search(r'(?<![\d.])'+re.escape(ip)+r'\s*:\s*'+re.escape(port)+r'(?!\d)', content)
-                   for _, content in files for ip, port in endpoints):
-            continue
         files.sort(key=lambda f: (0 if f[0]==main_path and main_path else 1 if f[0].endswith('/nginx.conf') else 2, f[0]))
         contents = dict(files)
         dump = ''.join('# configuration file '+name+':\n'+content+'\n' for name,content in files)
-        try: routes, parse_warnings = parse_nginx(dump)
+        try: routes, parse_warnings = parse_nginx(dump, include_locations=True)
         except (ValueError, IndexError, TypeError) as exc:
             routes = []; errors.append(source+' 解析失败：'+type(exc).__name__)
         else:
@@ -69,20 +74,46 @@ def scan_nginx(data, folder, snapshot, endpoints):
             matched = [(str(b.get('host')),str(b.get('port'))) for b in route.get('backends',[]) if (str(b.get('host')),str(b.get('port'))) in endpoints]
             if not matched: continue
             path = route.get('file',''); matched_files.add(path)
-            uri = route.get('uri',''); text = contents.get(path,''); snippet = ''
+            uri = route.get('uri',''); text = contents.get(route.get('locationFile') or path,''); snippet = ''
+            location_matched = bool(route.get('locationFile') and route.get('location'))
             if uri:
-                hits = list(re.finditer(r'(?m)^\s*location\s+(?:[=~^*]+\s+)?'+re.escape(uri)+r'\s*\{', text))
+                hits = list(re.finditer(r'(?m)^\s*location\s+'+re.escape(uri)+r'\s*\{', text))
                 if len(hits)==1:
                     end = text.find('}',hits[0].end()); body = text[hits[0].end():end] if end>=0 else ''
                     if end>=0 and '{' not in body and not re.search(r'["\'].*[{}].*["\']',body): snippet=redact_config(text[hits[0].start():end+1])
-            rows.append({'serverIp':server,'file':path,'uri':uri,'domains':route.get('domains',[]),'target':route.get('target',''),'backends':route.get('backends',[]),'matchedEndpoints':matched,'snippet':snippet,'snippetStatus':'INFERRED' if snippet else 'UNKNOWN','checkedAt':observed,'source':source,'evidence':'解析路由'})
+            rows.append({'serverIp':server,'file':path,'locationFile':route.get('locationFile',''),'uri':uri,'domains':route.get('domains',[]),'target':route.get('target',''),'backends':route.get('backends',[]),'matchedEndpoints':matched,'locationMatched':location_matched,'snippet':snippet,'snippetStatus':'INFERRED' if snippet else 'UNKNOWN','checkedAt':observed,'source':source,'evidence':'解析路由'})
         # A literal reference may be in an upstream file rather than the route file.
         for path, content in files:
             if path in matched_files: continue
             matched = [(ip,port) for ip,port in endpoints if re.search(r'(?<![\d.])'+re.escape(ip)+r'\s*:\s*'+re.escape(port)+r'(?!\d)',content)]
             if matched:
                 rows.append({'serverIp':server,'file':path,'uri':'','domains':[],'target':'','backends':[],'matchedEndpoints':matched,'snippet':'','snippetStatus':'UNKNOWN','checkedAt':observed,'source':source,'evidence':'原文地址引用；路由关系未确认'})
-    return rows, errors, warnings, sum(len(x[3]) for x in sources)
+    return rows, errors, warnings, sum(len(x[3]) for x in sources), len(servers)
+
+
+def scan_collected_nginx(snapshot, endpoints):
+    """Use every collected JumpServer route, the source of nginx-routes-full.csv."""
+    rows, warnings, servers, instances, files = [], [], set(), set(), 0
+    for asset in snapshot.get('assets', []):
+        ins = asset.get('inspection') or {}
+        routes = ins.get('nginxRoutes') or []
+        processes = [p for p in ins.get('processes', []) if str(p.get('kind','')).lower() == 'nginx']
+        if not routes and not processes: continue
+        identity = str(asset.get('id') or asset.get('ip') or '')
+        if identity: servers.add(identity)
+        else: warnings.append('Nginx 资产身份未知')
+        if ins.get('nginxStatus') != 'complete': warnings.append('存在 Nginx 配置采集不完整的资产')
+        files += int(ins.get('configurationCount') or 0)
+        if ins.get('configurationCount') is None: warnings.append('部分 Nginx 配置文件数量未知')
+        for route in routes:
+            if route.get('instance'): instances.add((identity, route['instance']))
+            matched = [(str(b.get('host')),str(b.get('port'))) for b in route.get('backends',[]) if (str(b.get('host')),str(b.get('port'))) in endpoints]
+            if not matched: continue
+            rows.append({'serverIp':asset.get('ip',''), 'file':route.get('file',''), 'uri':route.get('uri',''),
+                'domains':route.get('domains',[]), 'target':route.get('target',''), 'backends':route.get('backends',[]),
+                'matchedEndpoints':matched, 'snippet':'', 'snippetStatus':'UNKNOWN', 'checkedAt':ins.get('checkedAt',''),
+                'source':'JumpServer 快照', 'evidence':'快照解析路由', 'instance':route.get('instance','')})
+    return rows, sorted(set(warnings)), files, len(servers), len(instances)
 
 
 def scan(data, app_id, environment):
@@ -122,7 +153,10 @@ def scan(data, app_id, environment):
         ins = asset.get('inspection') or {}
         status = ins.get('nginxStatus') or 'unknown'
         statuses[status] = statuses.get(status, 0) + 1
-    nginx, nginx_errors, nginx_warnings, nginx_files = scan_nginx(data, folder, snapshot, endpoints)
+    from api_evidence import read_backend
+    api_monitor = read_backend(data, version, app_id, endpoints, snapshot)
+    nginx, nginx_warnings, nginx_files, nginx_servers, nginx_instances = scan_collected_nginx(snapshot, endpoints)
+    nginx_errors = []
     references = []
     root = data / 'application-config'
     folders = sorted(root.iterdir()) if root.is_dir() else []
@@ -172,7 +206,7 @@ def scan(data, app_id, environment):
                 config_errors.append('读取失败 %s/%s：%s' % (app_dir.name, rel, type(exc).__name__))
     return {'version': version, 'appId': app_id, 'appName': app.get('name'), 'environment': environment,
             'endpoints': sorted(endpoints), 'endpointSources': [{'ip':ip, 'port':port, 'sources':sorted(endpoint_sources.get((ip,port), []))} for ip, port in sorted(endpoints)], 'hosts': sorted(hosts), 'warnings': warnings, 'nginx': nginx,
-            'nginxStatuses': statuses, 'nginxErrors': nginx_errors, 'nginxWarnings':nginx_warnings,'nginxFilesScanned':nginx_files, 'references': references, 'configErrors': config_errors, 'configFilesScanned': scanned}
+            'nginxStatuses': statuses, 'nginxErrors': nginx_errors, 'nginxWarnings':nginx_warnings,'nginxFilesScanned':nginx_files, 'nginxServersScanned':nginx_servers, 'nginxInstancesScanned':nginx_instances, 'apiMonitor':api_monitor, 'references': references, 'configErrors': config_errors, 'configFilesScanned': scanned}
 
 
 if __name__ == '__main__':

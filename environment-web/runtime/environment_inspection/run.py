@@ -20,10 +20,10 @@ from tcp_run import collect as collect_tcp
 
 HERE = Path(__file__).resolve().parent
 STAGE_LABELS = {
-    'Nginx 与配置引用': ['Nginx', '配置引用'], 'Kong': ['Kong'], 'DNS': ['DNS'],
+    'Nginx 与配置引用': ['Nginx', '配置引用'], 'Kong网关': ['Kong网关'], 'API 流量': ['API 流量'], 'DNS': ['DNS'],
     '进程与 JVM、日志分析': ['当前进程 ', '应用日志 '],
     '应用配置与关联组件': ['应用配置与关联组件'], 'Dubbo': ['Dubbo'],
-    '300 秒 TCP 检查': ['TCP '], '生成 Excel 报告': [],
+    'TCP 检查': ['TCP '], '生成 Excel 报告': [],
 }
 _stage = None
 _status = []
@@ -78,6 +78,8 @@ def collect_host(ip, name, version, directory):
                 kind = event.get('event')
                 if kind == 'host':
                     observed = event.get('observedAt')
+                    if event.get('elevation') not in ('root', 'passwordless', 'password'):
+                        issues.append('提权未成功，当前账号可能无法读取目标进程及日志')
                     log('%s 已登录，发现 %s 个进程候选' % (ip, event.get('count')))
                     if not event.get('count'): issues.append('未发现应用进程，不能证明未运行')
                     if event.get('listenerStatus') != 'complete': issues.append('监听端口查询失败')
@@ -118,7 +120,11 @@ def log_status(archives, analyzed, analysis_errors, no_access, issues):
     if any('日志采集失败' in x or '归档传输未完成' in x or '打包时文件仍在变化' in x for x in issues):
         errors.append('部分日志采集或传输不完整')
     state = 'UNKNOWN' if not archives or not analyzed else 'PARTIAL' if errors else 'COMPLETE'
-    note = ('无 ACCESS LOG（已采集日志中未识别标准格式）；' if no_access else '') + '仅覆盖已发现日志；' + '; '.join(errors)
+    if not archives or not analyzed:
+        note = '未采集到可分析的日志，ACCESS LOG 状态未确认'
+        if issues: note += '；' + '；'.join(dict.fromkeys(issues))
+    else:
+        note = ('已采集日志中未识别标准 ACCESS LOG；' if no_access else '') + '仅覆盖已发现日志' + ('；' + '；'.join(errors) if errors else '')
     return state, note
 
 
@@ -138,10 +144,31 @@ def kong_rows(kong):
     return rows
 
 
+def nginx_status(snap):
+    api = snap['apiMonitor']
+    state = 'UNKNOWN' if not snap['endpoints'] or not snap['nginxServersScanned'] or not api['available'] else 'PARTIAL' if snap['nginxErrors'] or api.get('fallback') else 'COMPLETE'
+    locations = {(r.get('Nginx服务器IP'),r.get('Nginx实例'),r.get('配置文件'),r.get('URI'),r.get('域名')) for r in api['rows']}
+    count = str(len(locations)) if api['available'] else '未知'
+    note = '已分析：Nginx 服务器 %d 台，%d 个配置文件；匹配 Location %s 个' % (snap['nginxServersScanned'], snap['nginxFilesScanned'], count)
+    if not api['available']: note += '；'+api['warning']
+    if api.get('fallback'): note += '；API 监测使用旧版本 %s（生成于 %s），匹配当前端点，可能已过期' % (api['sourceVersion'], api.get('generatedAt') or '未知')
+    if snap['nginxErrors']: note += '；'+'；'.join(snap['nginxErrors'][:5])
+    return ['Nginx', state, note]
+
+
+def kong_status(kong):
+    informational = '仅按字面 IP:端口匹配；未核验 Target 健康状态'
+    warnings = [w for w in kong['warnings'] if w != informational]
+    state = 'UNKNOWN' if not kong['queried'] and not kong['matches'] else 'PARTIAL' if warnings else 'COMPLETE'
+    note = '查询 %d 个网关，匹配 %d 条' % (kong['queried'], len(kong['matches']))
+    if warnings: note += '；'+'；'.join(warnings)
+    return ['Kong网关', state, note]
+
+
 def short_status(row, snap, kong, dns, processes):
     label, state, detail = row
-    if label.startswith('当前进程 ') and state == 'UNKNOWN':
-        return [label, state, '未匹配进程']
+    if label in ('Nginx', '配置引用', 'Kong网关') or label.startswith(('当前进程 ', '应用日志 ')):
+        return row
     if state not in ('COMPLETE', 'PARTIAL'):
         return row
     if label == 'Nginx' and snap:
@@ -250,7 +277,13 @@ def main():
     parser.add_argument('--version', required=True)
     parser.add_argument('--targets', type=Path, required=True)
     parser.add_argument('--tcp-reports', type=Path, help='复用指定目录中已完成的 300 秒检测报告；不指定时执行实时检测')
+    parser.add_argument('--items', help='JSON 数组，指定巡检项目')
+    parser.add_argument('--tcp-targets', type=Path)
+    parser.add_argument('--tcp-duration', type=int, choices=[30, 60, 120, 300], default=300)
+    parser.add_argument('--api-traffic-days', type=int, choices=[1,2,3,7,14,21,30], default=1)
     args = parser.parse_args()
+    selected = set(json.loads(args.items)) if args.items else {'Nginx','配置引用','Kong网关','API 流量','DNS','进程与 JVM','日志采集与分析','应用配置与关联组件','Dubbo','TCP 检查'}
+    os.environ['ENVSCOPE_INSPECTION_LOGS'] = '1' if '日志采集与分析' in selected else '0'
     os.umask(0o077)
     os.environ['ENVSCOPE_INSPECTION_VERSION'] = args.version
     os.environ['ENVSCOPE_INSPECTION_TARGETS'] = str(args.targets)
@@ -258,7 +291,7 @@ def main():
     status = [['检查', '状态', '说明']]
     _status = status
     sheets = {}
-    stage('Nginx 与配置引用')
+    if selected & {'Nginx', '配置引用'}: stage('Nginx 与配置引用')
     log('开始读取应用部署、Nginx 和配置快照')
     try:
         result = subprocess.run([sys.executable, str(HERE/'snapshot_scan.py'), args.app_id, args.environment], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
@@ -266,54 +299,91 @@ def main():
         log('快照 %s；端点 %d；Nginx 路由 %d；配置引用 %d' % (snap['version'], len(snap['endpoints']), len(snap['nginx']), len(snap['references'])))
         sheets['部署端点'] = [['服务器IP', '端口', '来源']] + [[r['ip'], r['port'], r['sources']] for r in snap['endpointSources']]
         sheets['Nginx'] = [['服务器IP', '配置文件', 'URI', '域名', '目标', '后端', '命中端点', 'location', '片段置信度', '采集时间', '来源', '证据']] + [[r.get(k, '') for k in ('serverIp', 'file', 'uri', 'domains', 'target', 'backends', 'matchedEndpoints', 'snippet', 'snippetStatus', 'checkedAt', 'source', 'evidence')] for r in snap['nginx']]
+        sheets['API监测入口'] = [['Nginx服务器IP','Nginx实例','配置文件','域名','URI','服务IP+端口','应用ID','应用匹配说明','链路状态','链路置信度']] + [[r.get(k,'') for k in ('Nginx服务器IP','Nginx实例','配置文件','域名','URI','服务IP+端口','应用ID','应用匹配说明','链路状态','链路置信度')] for r in snap['apiMonitor']['rows']]
         sheets['配置引用'] = [['应用ID', '应用名', '配置文件', '行号', '配置项', '命中端点', '配置分组']] + [[r.get(k, '') for k in ('appId', 'appName', 'file', 'line', 'content', 'matchedEndpoints', 'group')] for r in snap['references']]
-        nginx_state = 'UNKNOWN' if not snap['endpoints'] or not snap['nginxFilesScanned'] else 'PARTIAL' if snap['nginxErrors'] else 'COMPLETE'
-        status.append(['Nginx', nginx_state, '扫描已下载配置 %d 个；读取错误 %d；解析提示 %d 条；主机名和变量后端未解析；%s' % (snap['nginxFilesScanned'], len(snap['nginxErrors']), len(snap['nginxWarnings']), '; '.join((snap['nginxErrors']+snap['nginxWarnings'])[:5]))])
-        status.append(['配置引用', 'UNKNOWN' if not snap['endpoints'] else 'PARTIAL' if snap['configErrors'] else 'COMPLETE', '按实际已下载文件扫描 %d 个；读取错误 %d；%s' % (snap['configFilesScanned'], len(snap['configErrors']), '; '.join(snap['configErrors'][:10]))])
+        api_monitor = snap['apiMonitor']
+        sheets['Nginx核查限制'] = [['类型','说明'], ['API 监测导出来源版本',api_monitor.get('sourceVersion') or '未知'], ['API 监测导出时间',api_monitor.get('generatedAt') or '未知'], ['版本限制','旧版导出与当前端点匹配，可能已过期' if api_monitor.get('fallback') else '使用同版本导出'], ['匹配范围','清单未匹配不代表无流量']] + [['采集限制',w] for w in snap['nginxWarnings']] + [['读取错误',e] for e in snap['nginxErrors']]
+        if any(not r.get('应用ID','').strip() for r in api_monitor['rows']): sheets['Nginx核查限制'].append(['应用身份','包含应用身份待确认的端点候选'])
+        if 'Nginx' in selected: status.append(nginx_status(snap))
+        refs = [r for r in snap['references'] if str(r.get('appId','')) != str(snap['appId'])]
+        ref_count = len({str(r['appId']) for r in refs if r.get('appId')})
+        config_state = 'UNKNOWN' if not snap['endpoints'] or not snap['configFilesScanned'] else 'PARTIAL' if snap['configErrors'] or any(not r.get('appId') for r in refs) else 'COMPLETE'
+        config_note = '完成配置文件核查，%d 个应用显示引用该服务（扫描 %d 个文件）' % (ref_count, snap['configFilesScanned'])
+        if config_state != 'COMPLETE': config_note = '配置文件核查未完成，已识别 %d 个应用显示引用该服务（扫描 %d 个文件）' % (ref_count, snap['configFilesScanned'])
+        if any(not r.get('appId') for r in refs): config_note += '；部分引用的应用身份未知'
+        if snap['configErrors']: config_note += '；' + '；'.join(snap['configErrors'][:5])
+        if '配置引用' in selected: status.append(['配置引用', config_state, config_note])
         for warning in snap['warnings']:
             status.append(['部署端点', 'UNKNOWN', warning])
     except (subprocess.CalledProcessError, OSError, ValueError) as exc:
         log('快照扫描失败：' + type(exc).__name__)
-        status.extend([['Nginx', 'FAILED', type(exc).__name__], ['配置引用', 'FAILED', type(exc).__name__]])
-    stage('Kong')
-    log('开始 Kong Admin 查询')
-    if 'snap' in locals():
-        try:
-            from kong_scan import scan_kong
-            kong = scan_kong(args.environment, snap['endpoints'])
-            sheets['Kong'] = kong_rows(kong)
-            unresolved = [r for r in kong['matches'] if not r.get('services') or not any(s.get('routes') for s in r.get('services', []))]
-            state = 'UNKNOWN' if not kong['queried'] else 'PARTIAL' if unresolved or kong['warnings'] else 'COMPLETE'
-            status.append(['Kong', state, '查询 %d 个网关，匹配 %d 条；%s' % (kong['queried'], len(kong['matches']), '; '.join(kong['warnings']))])
-            log('Kong 命中 %d 条 target' % len(kong['matches']))
-        except Exception as exc:
-            status.append(['Kong', 'FAILED', type(exc).__name__]); log('Kong 查询失败：' + type(exc).__name__)
-    else: status.append(['Kong', 'UNKNOWN', '应用端点不可用'])
-    stage('DNS')
-    log('开始 DNS 记录检查')
-    if 'snap' in locals():
-        try:
-            names = [name for row in snap['nginx'] if row.get('evidence') == '解析路由' for name in row.get('domains',[])]
-            if 'kong' in locals():
-                names.extend(host for row in kong['matches'] for service in row.get('services',[]) for route in service.get('routes',[]) for host in (route.get('hosts') or []))
-            query = base64.b64encode(json.dumps({'names':names,'ips':snap['hosts']},ensure_ascii=False).encode()).decode()
-            p = subprocess.run([sys.executable, str(HERE/'dns_scan.py'), snap['version'], query],stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True)
-            dns = json.loads(p.stdout)
-            sheets['DNS'] = [['域名','解析方式','解析记录','记录状态','线路','来源','租户','公网/内网','观察时间','匹配依据']] + [[r.get(k,'') for k in ('name','type','value','status','line','source','tenant','visibility','observedAt','reason')] for r in dns['records']]
-            name_note = '入口域名 %d 个' % len(set(names)) if names else '未发现明确入口域名，仅按服务器 IP 查询'
-            status.append(['DNS','PARTIAL' if dns['warnings'] else 'COMPLETE','来源：%s；%s；匹配 %d 条；%s' % (','.join(dns['sources']),name_note,len(dns['records']),'; '.join(dns['warnings']))])
-            log('DNS 匹配 %d 条记录' % len(dns['records']))
-        except (subprocess.SubprocessError, OSError, ValueError) as exc:
-            status.append(['DNS','FAILED',type(exc).__name__]); log('DNS 检查失败：'+type(exc).__name__)
-    else: status.append(['DNS','UNKNOWN','应用端点不可用'])
-    stage('进程与 JVM、日志分析')
+        status.extend([[name, 'FAILED', type(exc).__name__] for name in ('Nginx', '配置引用') if name in selected])
+    if selected & {'Kong网关', 'API 流量'}:
+        stage('Kong网关')
+        log('开始 Kong Admin 查询')
+        if 'snap' in locals():
+            try:
+                from kong_scan import scan_kong
+                kong = scan_kong(args.environment, snap['endpoints'], progress=log)
+                sheets['Kong'] = kong_rows(kong)
+                sheets['Kong核查限制'] = [['类型','说明']] + [['查询限制',w] for w in kong['warnings']]
+                if any(not r.get('services') or not any(s.get('routes') for s in r.get('services', [])) for r in kong['matches']):
+                    sheets['Kong核查限制'].append(['关联限制','部分匹配 Target 未关联到 Service 或 Route'])
+                if 'Kong网关' in selected: status.append(kong_status(kong))
+                log('Kong 命中 %d 条 target' % len(kong['matches']))
+            except Exception as exc:
+                if 'Kong网关' in selected: status.append(['Kong网关', 'FAILED', type(exc).__name__])
+                log('Kong 查询失败：' + type(exc).__name__)
+        else:
+            if 'Kong网关' in selected: status.append(['Kong网关', 'UNKNOWN', '应用端点不可用'])
+    if 'API 流量' in selected:
+        stage('API 流量')
+        log('核对 API 监测入口；从容器数据卷读取 Kong 日志缓存并分析归属')
+        if 'snap' in locals() and 'kong' in locals():
+            try:
+                from api_traffic import collect as collect_api_traffic
+                traffic = collect_api_traffic(Path(os.environ.get('ENVSCOPE_DATA','/data')), snap['version'], args.environment, snap['endpoints'], kong, snap['appId'], progress=log, days=args.api_traffic_days)
+                sheets['Kong流量'] = [['网关','请求开始日期（北京时间）','请求结束日期（北京时间）','最早日志 UTC','最晚日志 UTC','已读取文件数','可解析日志行','匹配请求数（含OPTIONS）','最近完整同步时间','OPTIONS','按日（北京时间）','按小时（北京时间）','HTTP方法','状态码','路径首段（模块候选）','热门API（不含查询参数）','Referer域名','Route路径','限制']]
+                for result in traffic['results']:
+                    sheets['Kong流量'].append([result.get(k,'') for k in ('gateway','requestedStartDay','requestedEndDay','start','end','files','parsed','requests','cacheUpdatedAt')]+[result.get('methods',{}).get('OPTIONS',0)]+[result.get(k,'') for k in ('days','hours','methods','statusCodes','modules','topApis','referers','prefixes','warnings')])
+                observed = [r for r in traffic['results'] if r.get('files') and r.get('parsed')]
+                count = sum(r.get('requests',0) for r in observed)
+                options = sum(r.get('methods',{}).get('OPTIONS',0) for r in observed)
+                note = '北京时间近 %d 天（含今天）；API 监测入口匹配 %%s 条；' % args.api_traffic_days % (len(snap['apiMonitor']['rows']) if snap['apiMonitor']['available'] else '未知')
+                if observed: note += 'Kong %d 台已读卷内日志（%s），已读取记录匹配 %d 次（含 OPTIONS %d 次）；具体时间范围见报告' % (len(observed), '；'.join(r['gateway']+' Target '+', '.join(r.get('targets', [])) for r in observed), count,options)
+                else: note += 'Kong 流量未确认'
+                note += '；'+'；'.join(traffic['warnings'])
+                status.append(['API 流量','PARTIAL' if observed else 'UNKNOWN',note])
+            except Exception as exc:
+                status.append(['API 流量','UNKNOWN','Kong 流量分析未完成：'+type(exc).__name__])
+        else: status.append(['API 流量','UNKNOWN','应用端点或 Kong 查询不可用'])
+    if 'DNS' in selected:
+        stage('DNS')
+        log('开始 DNS 记录检查')
+        if 'snap' in locals():
+            try:
+                names = [name for row in snap['nginx'] if row.get('evidence') == '解析路由' for name in row.get('domains',[])]
+                if 'kong' in locals():
+                    names.extend(host for row in kong['matches'] for service in row.get('services',[]) for route in service.get('routes',[]) for host in (route.get('hosts') or []))
+                query = base64.b64encode(json.dumps({'names':names,'ips':snap['hosts']},ensure_ascii=False).encode()).decode()
+                p = subprocess.run([sys.executable, str(HERE/'dns_scan.py'), snap['version'], query],stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True)
+                dns = json.loads(p.stdout)
+                sheets['DNS'] = [['域名','解析方式','解析记录','记录状态','线路','来源','租户','公网/内网','观察时间','匹配依据']] + [[r.get(k,'') for k in ('name','type','value','status','line','source','tenant','visibility','observedAt','reason')] for r in dns['records']]
+                name_note = '入口域名 %d 个' % len(set(names)) if names else '未发现明确入口域名，仅按服务器 IP 查询'
+                status.append(['DNS','PARTIAL' if dns['warnings'] else 'COMPLETE','来源：%s；%s；匹配 %d 条；%s' % (','.join(dns['sources']),name_note,len(dns['records']),'; '.join(dns['warnings']))])
+                log('DNS 匹配 %d 条记录' % len(dns['records']))
+            except (subprocess.SubprocessError, OSError, ValueError) as exc:
+                status.append(['DNS','FAILED',type(exc).__name__]); log('DNS 检查失败：'+type(exc).__name__)
+        else: status.append(['DNS','UNKNOWN','应用端点不可用'])
+    processes_by_ip = {}
+    if selected & {'进程与 JVM', '日志采集与分析'}: stage('进程与 JVM、日志分析')
     processes_sheet = [['服务器IP','PID','启动时间','运行天数','JVM 内存参数（Xms / Xmx）','RSS (MiB)','RSS / 启动参数 Xmx (%)','命令详情（脱敏）','工作目录','工作目录状态','应用目录候选及实际存在状态','监听端口']]
     processes_by_ip = {}
     files_sheet = [['服务器IP','归档/日志文件','总行数','识别访问日志行数','一周内行数','错误']]
     apis_sheet = [['服务器IP','方法','URI（不含查询参数）','状态码','访问次数','访问方 IP 集合']]
     hours_sheet = [['服务器IP','时间区间（小时）','访问次数']]
     errors_sheet = [['服务器IP','时间区间（小时）','日志级别','条数']]
-    if 'snap' in locals():
+    if 'snap' in locals() and selected & {'进程与 JVM', '日志采集与分析'}:
         for ip in snap['hosts']:
             log('开始通过 JumpServer 检查 '+ip)
             try:
@@ -322,8 +392,10 @@ def main():
                 for p in processes:
                     processes_sheet.append([ip]+[p.get(k,'') for k in ('pid','startedAt','days','jvmArgs','rssMiB','rssXmxPercent','command','cwd','cwdStatus','directories','listeners')])
                 if not processes: issues.append('未发现可确认的应用进程')
-                if not archives: issues.append('未采集到日志归档')
-                status.append(['当前进程 '+ip, 'COMPLETE' if processes else 'UNKNOWN', '按应用名参数或 jar 名匹配；共 %d 个；目录存在性已实查，业务归属仍为推断。'%len(processes)])
+                if '日志采集与分析' in selected and not archives: issues.append('未采集到日志归档')
+                process_note = '已核验 %d 个进程；目录存在性已实查，业务归属仍为推断' % len(processes) if processes else '无法确认目标进程；不能据此判断进程不存在'
+                if issues: process_note += '；' + '；'.join(dict.fromkeys(issues))
+                if '进程与 JVM' in selected: status.append(['当前进程 '+ip, 'PARTIAL' if processes and issues else 'COMPLETE' if processes else 'UNKNOWN', process_note])
                 analyzed = 0; analysis_errors = []; no_access = True
                 for archive in archives:
                     log('%s：本地分析 %s' % (ip, archive.name))
@@ -341,12 +413,12 @@ def main():
                         status.append(['API峰值 '+ip, 'OBSERVED', '每小时最高 %d 次：%s' % (peak, ', '.join(h['hour'] for h in result['hours'] if h['count'] == peak))])
                     issues.extend(result['warnings']); issues.extend(f['error'] for f in result['files'] if f['error'])
                 log_state, note = log_status(archives, analyzed, analysis_errors, no_access, issues)
-                status.append(['应用日志 '+ip, log_state, note])
+                if '日志采集与分析' in selected: status.append(['应用日志 '+ip, log_state, note])
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                status.extend([['当前进程 '+ip,'FAILED',type(exc).__name__],['应用日志 '+ip,'FAILED',type(exc).__name__]])
+                status.extend([[label+ip,'FAILED',type(exc).__name__] for name, label in [('进程与 JVM','当前进程 '),('日志采集与分析','应用日志 ')] if name in selected])
                 log(ip+' 实时采集失败：'+type(exc).__name__)
     sheets.update({'当前进程':processes_sheet, '日志文件':files_sheet, 'API访问':apis_sheet, '访问时段':hours_sheet, '异常时段':errors_sheet})
-    if 'snap' in locals():
+    if 'snap' in locals() and selected & {'应用配置与关联组件', 'Dubbo'}:
         stage('应用配置与关联组件')
         log('开始在容器内分析当前环境的已保存应用配置并导出脱敏摘要')
         try:
@@ -355,48 +427,51 @@ def main():
             urls = unlisted_urls(config['urls'], config['components'])
             sheets['引用URL'] = [['URL（不含认证信息及查询参数）','配置文件','行号','来源','证据及范围']] + [[u.get(k,'') for k in ('url','file','line','source','scope')] for u in urls]
             state='UNKNOWN' if not config['files'] else 'PARTIAL' if config['warnings'] else 'COMPLETE'
-            status.append(['应用配置与关联组件',state,'配置快照 %s；分析 %d 个文件，导出脱敏摘要；识别 %d 个端点，引用URL %d 条（已排除组件重复 %d 条）；生效状态未核实；%s' % (config['snapshotVersion'],len(config['files']),len(config['components']),len(urls),len(config['urls'])-len(urls),'; '.join(config['warnings']))])
+            if '应用配置与关联组件' in selected: status.append(['应用配置与关联组件',state,'配置快照 %s；分析 %d 个文件，导出脱敏摘要；识别 %d 个端点，引用URL %d 条（已排除组件重复 %d 条）；生效状态未核实；%s' % (config['snapshotVersion'],len(config['files']),len(config['components']),len(urls),len(config['urls'])-len(urls),'; '.join(config['warnings']))])
             log('已分析 %d 个配置文件，识别 %d 个端点和 %d 个非重复 URL（仅导出脱敏摘要）' % (len(config['files']),len(config['components']),len(urls)))
-            stage('Dubbo')
-            log('开始 Dubbo 注册关系检查')
-            dubbo=inspect_dubbo(args.app_id,args.environment,snap,config,processes_by_ip)
-            keys=('registry','interface','role','providerName','providerIp','providerPort','providerAppId','providerAppName','providerConfidence','consumerName','consumerIp','consumerPort','consumerAppId','consumerAppName','consumerConfidence')
-            sheets['Dubbo服务'] = [['Dubbo Register','服务接口','当前应用角色','Provider Name','Provider IP','Provider 端口','Provider 应用ID','Provider 应用名称','Provider 归属置信度','Consumer Name','Consumer IP','Consumer 端口','Consumer 应用ID','Consumer 应用名称','Consumer 归属置信度']] + [[r.get(k,'') for k in keys] for r in dubbo['rows'] if r.get('role') in ('PROVIDER','CONSUMER')]
-            status.append(['Dubbo',dubbo['status'],'匹配 %d 条注册关系；%s' % (len(dubbo['rows']),'; '.join(dubbo['warnings']))])
-            log('Dubbo：'+dubbo['status']+'，匹配 %d 条' % len(dubbo['rows']))
+            if 'Dubbo' in selected:
+                stage('Dubbo')
+                log('开始 Dubbo 注册关系检查')
+                dubbo=inspect_dubbo(args.app_id,args.environment,snap,config,processes_by_ip)
+                keys=('registry','interface','role','providerName','providerIp','providerPort','providerAppId','providerAppName','providerConfidence','consumerName','consumerIp','consumerPort','consumerAppId','consumerAppName','consumerConfidence')
+                sheets['Dubbo服务'] = [['Dubbo Register','服务接口','当前应用角色','Provider Name','Provider IP','Provider 端口','Provider 应用ID','Provider 应用名称','Provider 归属置信度','Consumer Name','Consumer IP','Consumer 端口','Consumer 应用ID','Consumer 应用名称','Consumer 归属置信度']] + [[r.get(k,'') for k in keys] for r in dubbo['rows'] if r.get('role') in ('PROVIDER','CONSUMER')]
+                status.append(['Dubbo',dubbo['status'],'匹配 %d 条注册关系；%s' % (len(dubbo['rows']),'; '.join(dubbo['warnings']))])
+                log('Dubbo：'+dubbo['status']+'，匹配 %d 条' % len(dubbo['rows']))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            status.extend([['应用配置与关联组件','FAILED',type(exc).__name__],['Dubbo','UNKNOWN','配置分析未完成']]);log('配置分析失败：'+type(exc).__name__)
-        stage('300 秒 TCP 检查')
-        log('开始逐台进行 300 秒 TCP 连接检测' if not args.tcp_reports else '读取指定的 300 秒 TCP 检测报告')
+            status.extend([[name, 'FAILED' if name == '应用配置与关联组件' else 'UNKNOWN', type(exc).__name__] for name in ('应用配置与关联组件','Dubbo') if name in selected]);log('配置分析失败：'+type(exc).__name__)
+    if 'TCP 检查' in selected and 'snap' in locals():
+        stage('TCP 检查')
+        log(f'开始逐台进行 {args.tcp_duration} 秒 TCP 连接检测' if not args.tcp_reports else f'读取指定的 {args.tcp_duration} 秒 TCP 检测报告')
         tcp_errors=[]
         if args.tcp_reports:
             tcp_paths = sorted(args.tcp_reports.glob('tcp-*.json'))
         else:
-            tcp_paths,tcp_errors=collect_tcp(args.app_id,args.environment,args.output/'tcp_reports',log)
+            tcp_paths,tcp_errors=collect_tcp(args.app_id,args.environment,args.output/'tcp_reports',log, args.tcp_duration, args.tcp_targets)
         by_ip={}; reports_by_identity={}
         for path in tcp_paths:
             try:
                 report=json.loads(path.read_text(encoding='utf-8')); target=report.get('target') or {}; ip=target.get('serverIp'); pid=target.get('pid')
-                if not ip or report.get('environment')!=args.environment or report.get('sourceVersion')!=snap['version'] or report.get('coverage',{}).get('requestedSeconds')!=300:
+                if not ip or report.get('environment')!=args.environment or report.get('sourceVersion')!=snap['version'] or report.get('coverage',{}).get('requestedSeconds')!=args.tcp_duration:
                     tcp_errors.append((str(ip or path.name),'报告版本、环境或观察时长不匹配')); continue
                 reports_by_identity[(target.get('assetId'), pid)] = report
             except (OSError,ValueError,TypeError): tcp_errors.append((path.name,'读取报告失败'))
-        targets = json.loads(args.targets.read_text())
+        targets = json.loads((args.tcp_targets or args.targets).read_text())
         for index, target in enumerate(targets):
             ip, pid = target.get('ip') or '未知服务器', target.get('pid')
             key = f'{ip} PID {pid}'
             report=reports_by_identity.get((target.get('assetId'), pid))
             if not report:
-                detail=target.get('reason') or '；'.join(message for host,message in tcp_errors if host in ('',ip)) or '没有该实例的 300 秒检测报告'
+                detail=target.get('reason') or '；'.join(message for host,message in tcp_errors if host in ('',ip)) or f'没有该实例的 {args.tcp_duration} 秒检测报告'
                 status.append(['TCP '+key,'UNKNOWN',detail]); sheets['TCP_%d' % (index+1)]=[['状态','说明'],['UNKNOWN',detail]]; continue
             sheets['TCP_%d' % (index+1)]=tcp_display_rows(report)
             by_ip[key] = report
             coverage=report.get('coverage',{}); st=str(report.get('status','UNKNOWN')).upper()
-            status.append(['TCP '+key,st,'请求 300 秒，实际有效跨度 %s 秒；%s' % (coverage.get('actualSeconds','UNKNOWN'),'；'.join(report.get('warnings',[])[:4]))])
-    else:
-        status.extend([['应用配置与关联组件','UNKNOWN','应用端点不可用'],['Dubbo','UNKNOWN','应用端点不可用'],['TCP','UNKNOWN','应用端点不可用']])
+            status.append(['TCP '+key,st,'请求 %s 秒，实际有效跨度 %s 秒；%s' % (args.tcp_duration, coverage.get('actualSeconds','UNKNOWN'),'；'.join(report.get('warnings',[])[:4]))])
+    elif 'TCP 检查' in selected:
+        status.append(['TCP ', 'UNKNOWN', '应用端点不可用'])
     stage('生成 Excel 报告')
-    status.append(['目标服务器资源', 'UNKNOWN', '尚未实现，不能据此判断缩容条件'])
+    for name in sorted({'Nginx','配置引用','Kong网关','API 流量','DNS','进程与 JVM','日志采集与分析','应用配置与关联组件','Dubbo','TCP 检查'} - selected):
+        status.append([name, 'SKIPPED', '未选择'])
     sheets['检查详情'] = [list(row) for row in status]
     snap_result, kong_result, dns_result = locals().get('snap'), locals().get('kong'), locals().get('dns')
     status = [status[0]] + [short_status(row, snap_result, kong_result, dns_result, processes_by_ip) for row in status[1:]]

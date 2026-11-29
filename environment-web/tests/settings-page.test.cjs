@@ -9,20 +9,28 @@ const { renderToStaticMarkup } = require('react-dom/server');
 
 const SOURCE = 'app/settings/page.tsx';
 
+test('scheduled tasks entrance uses a normal browser navigation', () => {
+  assert.match(renderPage(), /<a class="[^"]+" href="\/settings\/tasks">查看定时任务<\/a>/);
+});
+
 function renderPage(initialState = null) {
   let stateIndex = 0;
   const sandbox = {
     exports: {},
     require: (id) => {
-      if (id === 'react') return { ...React, useState: (v) => [stateIndex++ === 0 ? initialState : v, () => {}], useEffect: () => {} };
+      if (id === 'react') return { ...React, useState: (v) => [stateIndex++ === 5 ? initialState : v, () => {}], useEffect: () => {} };
       if (id === 'react/jsx-runtime') return require(id);
+      if (id === 'next/link') return { __esModule: true, default: ({ children, ...props }) => React.createElement('a', props, children) };
       if (id === '@/app/page') return { Shell: ({ children }) => children };
       if (id === '@/lib/datetime') return { formatBeijingTime: (value) => value || '—' };
       if (id === '@/components/aliyun-tenant-settings')
         return { AliyunTenantSettings: () => React.createElement('h2', null, '阿里云租户管理') };
+      if (id === '@/components/application-config-results') return { ApplicationConfigResults: () => null };
+      if (id === '@/components/nginx-export-settings') return { NginxExportSettings: () => null };
       if (id.includes('input')) return { Input: (props) => React.createElement('input', props) };
       if (id.includes('button'))
         return {
+          buttonVariants: () => 'test-button',
           Button: ({ children, disabled }) =>
             React.createElement('button', { disabled: disabled ? '' : undefined }, children),
         };

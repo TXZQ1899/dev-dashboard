@@ -20,9 +20,9 @@ const now=Date.parse('2026-09-18T12:00:00Z');
 function render(assets,options={}) {
  let index=0;
  // ServerInspections 的状态顺序：login, query, duration, env, owner, page, size, sort, expanded, selected, procSort, procQuery, inspect, pwTarget, pwBusy, pwError, commandDialog, now；
- // 之后是 ServerDetails：routeQuery, webappQuery, routeIndex, files, filesBusy, filesError；最后是密码弹窗的 password 输入。
+ // 之后是 ServerDetails：routeQuery, webappQuery, routeIndex, files, filesBusy, filesError；最后是提权弹窗的 method 选择与 password 输入。
  const state=[options.login||'can_login',options.query||'',options.duration||'all',options.env||'all',options.owner||'all',options.page||1,options.size||25,options.sort||{field:'ip',dir:'asc'},options.expanded||{},options.selected||'',options.procSort||{},options.procQuery||{},options.inspect||{},options.pwTarget||null,options.pwBusy||false,options.pwError||'',options.commandDialog||null,now,
-  options.routeQuery||'',options.webappQuery||'',typeof options.routeIndex==='number'?options.routeIndex:-1,options.files||null,false,'',''];
+  options.routeQuery||'',options.webappQuery||'',typeof options.routeIndex==='number'?options.routeIndex:-1,options.files||null,false,'','',options.pwMethod||'su',''];
  const requireModule=id=>{
   if(id==='react')return {...React,useEffect:(fn,deps)=>{if(options.runRequestEffect&&deps?.[0]===options.processRequest)fn();},useMemo:f=>f(),useState:initial=>{const i=index++;return [i<state.length?state[i]:typeof initial==='function'?initial():initial,value=>options.changes?.push([i,value])];}};
   if(id==='@/components/use-server-inspect')return evaluate('components/use-server-inspect.tsx',requireModule);
@@ -120,9 +120,13 @@ test('process details show JVM configuration, RSS, and RSS to Xmx independently'
  const java={...process,pid:123,command:'java -Xms512m -Xmx2g -jar app.jar',rssKB:1048576};
  const node={...process,pid:124,name:'node',kind:'Node.js',command:'node app.js -Xmx1g',rssKB:2048};
  const html=render([{...asset,inspection:{...inspection,processes:[java,node]}}],{expanded:{a:{type:'全部进程',page:1}}});
- for(const text of ['JVM 配置','实际 RSS','RSS/XMX 百分比','-Xms512m -Xmx2g','1024.0 MiB','50.0%','2.0 MiB'])assert.ok(html.includes(text),text);
+ for(const text of ['JVM 配置','实际 RSS','RSS/XMX','进程启动时间','运行时间','-Xms512m','-Xmx2g','1024.0 MiB','50.0%','2.0 MiB'])assert.ok(html.includes(text),text);
+ assert.match(html,/<span class="block">-Xms512m<\/span><span class="block">-Xmx2g<\/span>/,'JVM 配置每个参数一行');
+ assert.ok(!html.includes('RSS/XMX 百分比')&&!html.includes('进程启动时间（北京时间）')&&!html.includes('运行时间（推算至当前）'),'表头使用精简字段名');
  const row=html.match(/<tr[^>]*><td[^>]*>124<\/td>.*?<\/tr>/)?.[0];
  assert.ok(row);assert.match(row,/>—<\/td><td[^>]*>2\.0 MiB<\/td><td[^>]*>—<\/td>/);
+ assert.match(row,/2025-09-17<small[^>]*>20:00:00<\/small>/,'启动时间按日期、时间两行展示');
+ assert.match(row,/>\d+天 \d+小时<\/td>/,'运行时间只保留天和小时');
 });
 test('operational process exclusions match executable identity without hiding business lookalikes',()=>{
  const hidden=[
@@ -335,7 +339,7 @@ test('服务器行仅为明确的普通账号权限显示标识',()=>{
 test('elevation-failed server shows the root password dialog for single inspect',()=>{
  const failed={...inspection,warnings:['提权失败，root 密码登录错误'],sudoStatus:'password_error'};
  const html=render([{...asset,inspection:failed}],{pwTarget:{id:'a',ip:'10.0.0.2',hostname:'server',inspection:failed}});
- for(const text of ['确认并采集','直接采集','取消','新的 root 密码','更新密码映射表'])assert.ok(html.includes(text),text);
+ for(const text of ['确认并采集','直接采集','取消','新的 root 密码','更新密码映射表','sudo su'])assert.ok(html.includes(text),text);
 });
 test('expanded ip shows a tab per present process category and filters rows by tab',()=>{
  const nginx={pid:9,ppid:1,user:'root',name:'nginx',kind:'Nginx',elapsedSeconds:100,startedAt:'2026-09-17T11:58:20Z',command:'nginx: master process /usr/sbin/nginx'};
@@ -351,7 +355,7 @@ test('expanded tomcat row shows instance business name without app link when unm
  const tomcat={...process,pid:23251,user:'root',name:'java',kind:'Java',command:'/opt/jdk1.8.0_101/jre/bin/java -Djava.util.logging.config.file=/opt/apache-tomcat_dolphin-webhook/conf/logging.properties -Dcatalina.base=/opt/apache-tomcat_dolphin-webhook -Dcatalina.home=/opt/apache-tomcat_dolphin-webhook org.apache.catalina.startup.Bootstrap start'};
  const html=render([{...asset,inspection:{...inspection,processes:[tomcat]}}],{expanded:{a:{type:'Tomcat',page:1}}});
  assert.ok(html.includes('dolphin-webhook'),'进程名取 catalina 实例目录业务名');
- assert.ok(html.includes('Tomcat · root'),'保留进程类别与用户副信息');
+ assert.match(html,/Tomcat<\/small><small[^>]*>root<\/small>/,'进程类别与用户分行展示');
  assert.ok(!html.includes('/applications?appId='),'未关联到 DevOps 应用时不渲染跳转链接');
  assert.ok(!html.includes('（1441）'),'未关联时不追加应用ID');
 });
@@ -362,7 +366,7 @@ test('expanded tomcat row renders name with app id and links to applications pag
    tomcatProcessApp:(ip,p)=>ip==='10.0.0.2'&&p.pid===23251?{id:'1441',name:'dolphin-webhook'}:undefined,
  });
  assert.ok(html.includes('href="/applications?appId=1441#app-1441"'),'进程名链接到应用列表对应应用');
- assert.ok(html.includes('dolphin-webhook（1441）'),'展示业务名与 DevOps 应用ID');
+ assert.match(html,/<a[^>]*>dolphin-webhook<\/a><small[^>]*title="DevOps 应用ID">1441<\/small>/,'业务名与应用ID分行展示');
 });
 test('expanded java jar row shows jar name without suffix when unmatched',()=>{
  const html=render([asset],{expanded:{a:{type:'Java Jar',page:1}}});
@@ -377,7 +381,7 @@ test('expanded java jar row renders name with app id and links when matched',()=
    jarProcessApp:(ip,p)=>ip==='10.0.0.2'&&p.pid===2?{id:'1441',name:'app-api'}:undefined,
  });
  assert.ok(html.includes('href="/applications?appId=1441#app-1441"'),'进程名链接到应用列表对应应用');
- assert.ok(html.includes('app-api（1441）'),'展示 jar 业务名与 DevOps 应用ID');
+ assert.match(html,/<a[^>]*>app-api<\/a><small[^>]*title="DevOps 应用ID">1441<\/small>/,'业务名与应用ID分行展示');
 });
 test('expanded process list paginates per server and clamps stale pages',()=>{
  const processes=Array.from({length:26},(_,i)=>({...process,pid:i+1,command:`java -jar app-${i+1}.jar`}));
@@ -723,7 +727,7 @@ test('multi-env host appends per-process environment label; unmatched flags 待�
    appEnvs:{'1656':['SIMULATION']},
  };
  const html=render([multi],opts);
- assert.match(html,/phoenix-mappingtool（1656）/);
+ assert.match(html,/phoenix-mappingtool<\/a>.*?<small[^>]*title="DevOps 应用ID">1656<\/small>/);
  assert.ok(html.includes('仿真环境'),'关联应用在该 IP 的环境应标注为仿真环境');
  assert.ok(!html.includes('测试环境'),'该应用不部署于测试环境，不应出现测试标签');
  assert.ok(html.includes('环境待识别'),'MySQL 进程未关联 DevOps 应用，标注环境待识别');
@@ -756,4 +760,19 @@ test('nginx check links are offered only for the master, even without an observe
  assert.ok(!html.includes('检测上下游:a:10'),'不把合并端口当作空闲代表 PID 的监听证据');
  const none=render([{...asset,inspection:{...inspection,processes:[idleWorker]}}],open);
  assert.ok(!none.includes('检测上下游'),'worker 均无监听时不显示检测入口');
+});
+
+test('Docker container listeners and published mappings stay separate from host ports',()=>{
+ const p={pid:900,ppid:1,name:'nginx',kind:'Nginx',startedAt:'2026-09-17T00:00:00Z',elapsedSeconds:1,command:'nginx: master process /usr/sbin/nginx',dockerListeners:{containerId:'a'.repeat(64),networkNamespace:'net:[42]',startTicks:'7',listenerStatus:'observed',listeners:[{address:'*',port:80,protocol:'tcp',confidence:'EXACT'}],publishedPorts:[{containerPort:80,hostIp:'0.0.0.0',hostPort:8081}]}};
+ const host={...asset,inspection:{...inspection,processes:[p]}};
+ const rows=lib.processRows([host],now);
+ assert.equal(rows[0].process.ports,undefined);
+ assert.equal(rows[0].process.dockerListeners.listeners[0].port,80);
+ const data=processExport.serverProcessExportRows([{asset:host,rows}],{spec:()=>'',ports:()=>[],categories:()=>[],name:()=>p.name,date:()=>''});
+ assert.match(data.detail[1][13],/容器 TCP：\*:80/);
+ assert.match(data.detail[1][13],/Docker 映射配置：0\.0\.0\.0:8081 → 80\/tcp/);
+ const html=render([host],{expanded:{a:{type:'全部进程',page:1}}});
+ assert.match(html,/容器 TCP：/);
+ assert.match(html,/Docker 映射配置：/);
+ assert.match(html,/8081/);
 });

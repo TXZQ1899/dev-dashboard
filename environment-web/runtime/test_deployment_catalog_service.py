@@ -68,6 +68,11 @@ class CatalogServiceTests(unittest.TestCase):
         handler.do_GET()
         service.environment_check_state.assert_called_once_with('task')
         handler.json.assert_called_once_with(200, {'job': {'id':'task'}, 'report':None})
+        handler, service = self.handler('GET', '/api/catalog/environment-check?history=1&unitId=unit&environment=TEST&before=old')
+        service.environment_check_history.return_value = {'jobs': [], 'nextCursor': None}
+        handler.do_GET()
+        service.environment_check_history.assert_called_once_with('unit', 'TEST', 'old')
+        handler.json.assert_called_once_with(200, {'jobs': [], 'nextCursor': None})
 
     def test_sync_pins_snapshot_and_database_failure_does_not_change_pointer(self):
         with tempfile.TemporaryDirectory() as tmp:

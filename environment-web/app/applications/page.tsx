@@ -59,6 +59,21 @@ type GitCheckState = {
   job: {status: string; completed?: number; total?: number; error?: string};
   result?: {snapshotCollectedAt: string; checkedAt: string; apps: Record<string, {url: string; status: string; reason: string}[]>} | null;
 };
+type RefreshJob = {id:string;status:string;phase?:string;error?:string};
+
+async function waitForDevopsRefresh(job: RefreshJob, onPhase: (phase: string) => void): Promise<void> {
+  const jobId = job.id;
+  while (job.status === 'running') {
+    onPhase(job.phase || '正在采集并启用新版本');
+    await new Promise(resolve => window.setTimeout(resolve, 3000));
+    const response = await fetch('/api/settings/state', {cache:'no-store'});
+    if (!response.ok) throw new Error('无法读取采集任务状态，请在设置中查看');
+    const state = await response.json() as {job?: RefreshJob};
+    if (state.job?.id !== jobId) throw new Error('采集任务状态已变化，请在设置中查看结果');
+    job = state.job;
+  }
+  if (job.status !== 'succeeded') throw new Error(job.error || job.phase || '采集失败，请在设置中查看');
+}
 
 // 环境列文案，页面展示与 CSV 导出共用同一口径。
 function envCellText(a: App, e: Env): string {
@@ -300,9 +315,12 @@ function AppList() {
     setAppRefresh(prev=>({...prev,[app.id]:{busy:true,message:'',error:''}}));
     try {
       const response=await fetch('/api/settings/devops-app',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({appId:app.id})});
-      const result=await response.json() as {error?:string};
+      const result=await response.json() as {error?:string;job?:RefreshJob};
       if(!response.ok)throw new Error(result.error||'操作失败');
-      setAppRefresh(prev=>({...prev,[app.id]:{busy:false,message:'已启动该应用的单应用采集，完成后刷新页面查看最新部署记录',error:''}}));
+      if (!result.job?.id) throw new Error('采集任务已启动，但无法确认任务状态，请在设置中查看');
+      await waitForDevopsRefresh(result.job, phase => setAppRefresh(prev=>({...prev,[app.id]:{busy:true,message:phase,error:''}})));
+      setAppRefresh(prev=>({...prev,[app.id]:{busy:true,message:'采集完成，正在加载最新数据',error:''}}));
+      window.location.reload();
     } catch(e) {
       setAppRefresh(prev=>({...prev,[app.id]:{busy:false,message:'',error:e instanceof Error?e.message:'操作失败'}}));
     }

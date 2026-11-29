@@ -46,7 +46,8 @@ export function serverProcessExportRows(groups: Group[], options: Options): {sum
       const p=row.process, jvm=row.workerCount?{config:'',rssToXmxPercent:null}:jvmMemory(p);
       const direct=p.ports||[];
       const inferred=[...new Set((p.inferredPorts||[]).filter(port=>!direct.includes(port.port)).map(port=>port.port))].sort((a,b)=>a-b);
-      const portText=[direct.length?direct.join(', '):'',inferred.length?`${inferred.join(', ')}（推断）`:''].filter(Boolean).join('；')||'—';
+      const docker=p.dockerListeners;
+      const portText=[direct.length?direct.join(', '):'',inferred.length?`${inferred.join(', ')}（推断）`:'',docker?`容器 TCP：${docker.listeners.length?docker.listeners.map(x=>`${x.address}:${x.port}`).join(', '):'未观察到 PID 监听'}`:'',docker?.publishedPorts.length?`Docker 映射配置：${docker.publishedPorts.map(x=>`${x.hostIp||'绑定地址未知'}:${x.hostPort} → ${x.containerPort}/tcp`).join('、')}`:''].filter(Boolean).join('；')||'—';
       const pod=row.kubernetes?`${row.kubernetes.namespace||'命名空间未知'} / ${row.kubernetes.podName||'Pod 名称未知'} / ${row.kubernetes.containerName||'容器名称未知'}`:'—';
       const podPorts=row.kubernetes?(row.kubernetes.listeners.length?row.kubernetes.listeners.map(p=>`${p.address}:${p.port}`).join(', '):row.kubernetes.listenerStatus==='observed'?'未观察到 PID 监听':'未能采集'):'—';
       const app=options.application?.(asset,row);

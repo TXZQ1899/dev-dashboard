@@ -13,12 +13,12 @@ def node_event(instance, status, reason=None):
     print(json.dumps({'event':'node', 'instanceId':instance, 'status':status, 'reason':reason}, ensure_ascii=False), flush=True)
 
 
-def collect(app_id, environment, output, progress=print):
+def collect(app_id, environment, output, progress=print, duration=300, targets_path=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = Path(os.environ.get('ENVSCOPE_DATA', '/data'))
     version = os.environ['ENVSCOPE_INSPECTION_VERSION']
-    targets = json.loads(Path(os.environ['ENVSCOPE_INSPECTION_TARGETS']).read_text())
+    targets = json.loads(Path(targets_path or os.environ['ENVSCOPE_INSPECTION_TARGETS']).read_text())
     folder = data/'versions'/version
     snapshot = json.loads((folder/'jumpserver-snapshot.json').read_text())
     inventory = json.loads((folder/'snapshot.json').read_text())
@@ -43,15 +43,16 @@ def collect(app_id, environment, output, progress=print):
             processes = [p for p in (assets[0].get('inspection') or {}).get('processes', []) if p.get('pid') == pid] if len(assets) == 1 else []
             if len(processes) != 1 or processes[0].get('startedAt') != target.get('startedAt'):
                 raise ValueError('进程身份无法确认')
-            progress(f'{ip} PID {pid}：开始 300 秒 TCP 检测')
-            last = [0, '']
+            progress(f'{ip} PID {pid}：开始 {duration} 秒 TCP 检测')
+            last = {}
             def notify(message, **details):
                 tick = time.monotonic()
-                if message != last[1] or tick-last[0] >= 20:
+                if message not in last or tick-last[message] >= 20:
                     progress(f'{ip} PID {pid}：{message}')
-                    last[:] = [tick, message]
+                    if len(last) >= 256 and message not in last: last.pop(next(iter(last)))
+                    last[message] = tick
             report = inspect_application(assets[0], processes[0], inventory.get('apps', []), snapshot.get('assets', []),
-                                         saved, ip_map, environment, 300, progress=notify)
+                                         saved, ip_map, environment, duration, progress=notify)
             report['sourceVersion'] = version
             path = output/f'tcp-{index}.json'
             path.write_text(json.dumps(report, ensure_ascii=False), encoding='utf-8')

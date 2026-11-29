@@ -391,7 +391,11 @@ class Catalog:
             rows = self.execute(conn, f'''
                 SELECT a.id, a.unit_id, a.environment, a.current_jvm_config,
                        a.xms_new, a.xmx_new, a.operator, a.created_at, a.note,
-                       u.code AS app_code, u.name AS app_name
+                       u.code AS app_code, u.name AS app_name,
+                       (SELECT COUNT(*) FROM deployment_instance i
+                        JOIN deployment_unit_environment e ON e.id = i.unit_environment_id
+                        WHERE e.unit_id = a.unit_id AND e.environment = a.environment
+                          AND i.presence_status = 'PRESENT') AS node_count
                 FROM jvm_adjustment a
                 LEFT JOIN deployment_unit u ON u.id = a.unit_id
                 {where}
@@ -406,7 +410,7 @@ class Catalog:
         ordered = sorted(seen.values(), key=lambda r: (r['environment'] or '', r['app_name'] or '', r['created_at']))
         buf = io.StringIO(newline='')
         writer = csv.writer(buf)
-        writer.writerow(['应用ID', '应用名称', '环境', '修改前JVM参数', '修改后JVM参数', '修改时间', '操作人', '备注'])
+        writer.writerow(['应用ID', '应用名称', '环境', '调整节点数', '修改前JVM参数', '修改后JVM参数', '修改时间', '操作人', '备注'])
         def _fmt(dt):
             if not dt:
                 return ''
@@ -428,7 +432,9 @@ class Catalog:
                 r['app_code'] or r['unit_id'] or '',
                 r['app_name'] or '',
                 env_label.get(r['environment'], r['environment'] or ''),
-                before, after,
+                r.get('node_count') or 0,
+                f"'{before}" if before else '',
+                f"'{after}" if after else '',
                 _fmt(r['created_at']),
                 r['operator'] or '',
                 r['note'] or '',

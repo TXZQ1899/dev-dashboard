@@ -1,5 +1,5 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { EnvironmentServers } from '@/components/environment-servers';
 import {
   Activity,
@@ -8,6 +8,9 @@ import {
   LayoutDashboard,
   List,
   Layers3,
+  Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Route,
   Maximize,
   Server,
@@ -40,6 +43,8 @@ import { fetchedAt as ecsDate } from '@/lib/ecs';
 import { fetchedAt as specsDate } from '@/lib/server-specs';
 import { clb } from '@/lib/clb';
 import { formatBeijingDate, formatBeijingTime } from '@/lib/datetime';
+const NAV_COLLAPSE_KEY = 'atlas:nav-collapsed';
+
 export function Shell({
   children,
   active = 'dashboard',
@@ -47,6 +52,25 @@ export function Shell({
   children: React.ReactNode;
   active?: string;
 }) {
+  const [navCollapsed, setNavCollapsed] = useState(false);
+  useEffect(() => {
+    try {
+      setNavCollapsed(window.localStorage.getItem(NAV_COLLAPSE_KEY) === '1');
+    } catch {
+      // 本地存储不可用时保持默认展开
+    }
+  }, []);
+  function toggleNav() {
+    setNavCollapsed((previous) => {
+      const next = !previous;
+      try {
+        window.localStorage.setItem(NAV_COLLAPSE_KEY, next ? '1' : '0');
+      } catch {
+        // 本地存储不可用时仅切换当前会话
+      }
+      return next;
+    });
+  }
   const snapshotDate =
     active === 'topology'
       ? '实时查询'
@@ -62,7 +86,7 @@ export function Shell({
                 ? formatBeijingDate(repositorySnapshot.accessDate)
                 : formatBeijingDate(inventoryDate);
   return (
-    <div className="shell">
+    <div className={'shell' + (navCollapsed ? ' is-nav-collapsed' : '')}>
       <aside className="sidebar">
         <a href="/" className="brand">
           <span className="brand-icon">
@@ -74,25 +98,30 @@ export function Shell({
         </a>
         <div className="nav-label">工作空间</div>
         <nav>
-          <a className={active === 'dashboard' ? 'active' : ''} href="/">
+          <a className={active === 'dashboard' ? 'active' : ''} href="/" title={navCollapsed ? '环境总览' : undefined}>
             <LayoutDashboard size={18} />
             环境总览
           </a>
-          <a className={active === 'apps' ? 'active' : ''} href="/applications">
+          <a className={active === 'apps' ? 'active' : ''} href="/applications" title={navCollapsed ? '应用列表' : undefined}>
             <List size={18} />
             应用列表
           </a>
-          <a className={active === 'deployment-units' ? 'active' : ''} href="/deployment-units">
+          <a className={active === 'deployment-units' ? 'active' : ''} href="/deployment-units" title={navCollapsed ? '部署单元' : undefined}>
             <Layers3 size={18} />
             部署单元
           </a>
-          <a className={active === 'topology' ? 'active' : ''} href="/topology">
+          <a className={active === 'api-monitoring' ? 'active' : ''} href="/api-monitoring" title={navCollapsed ? 'API 监测' : undefined}>
+            <Activity size={18} />
+            API 监测
+          </a>
+          <a className={active === 'topology' ? 'active' : ''} href="/topology" title={navCollapsed ? '拓扑路径查询' : undefined}>
             <Route size={18} />
             拓扑路径查询
           </a>
           <a
             className={active === 'repos' ? 'active' : ''}
             href="/repositories"
+            title={navCollapsed ? '代码库全景' : undefined}
           >
             <Boxes size={18} />
             代码库全景
@@ -100,24 +129,27 @@ export function Shell({
           <a
             className={active.startsWith('ecs-') || active.startsWith('server-') || active === 'datacenter' ? 'active' : ''}
             href="/servers"
+            title={navCollapsed ? '服务器资源' : undefined}
           >
             <Server size={18} />
             服务器资源
           </a>
-          <a className={active === 'dms' ? 'active' : ''} href="/aliyun/dms">
+          <a className={active === 'dms' ? 'active' : ''} href="/aliyun/dms" title={navCollapsed ? '阿里云DMS资源' : undefined}>
             <Database size={18} />
             阿里云DMS资源
           </a>
           <a
             className={active === 'clb' ? 'active' : ''}
             href="/aliyun/clb"
+            title={navCollapsed ? 'CLB 全景' : undefined}
           >
-            <Activity size={18} />
+            <Network size={18} />
             CLB 全景
           </a>
           <a
             className={active === 'jumpserver' ? 'active' : ''}
             href="/jumpserver"
+            title={navCollapsed ? 'JumpServer 纳管服务器' : undefined}
           >
             <Server size={18} />
             JumpServer 纳管服务器
@@ -125,11 +157,22 @@ export function Shell({
           <a
             className={active === 'resources' ? 'active' : ''}
             href="/resources"
+            title={navCollapsed ? 'IP 资源全景' : undefined}
           >
             <Database size={18} />
             IP 资源全景
           </a>
         </nav>
+        <button
+          type="button"
+          className="nav-toggle"
+          onClick={toggleNav}
+          aria-label={navCollapsed ? '展开导航' : '折叠导航'}
+          aria-expanded={!navCollapsed}
+          title={navCollapsed ? '展开导航' : '折叠导航'}
+        >
+          {navCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+        </button>
         <div className="side-bottom">
           <span className="avatar">OP</span>
           <div>
@@ -142,7 +185,7 @@ export function Shell({
           <SettingsLink />
           <span>
             工作空间 <b>/</b>{' '}
-            {active === 'topology' ? '拓扑路径查询' : active === 'clb' ? 'CLB 全景' : active === 'dms'
+            {active === 'api-monitoring' ? 'API 监测' : active === 'topology' ? '拓扑路径查询' : active === 'clb' ? 'CLB 全景' : active === 'dms'
               ? '阿里云DMS资源'
               : active === 'resources'
               ? 'IP 资源全景'

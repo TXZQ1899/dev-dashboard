@@ -33,13 +33,31 @@
 .catalog-config-button:hover { background: #edf6f0; }
 .catalog-config-button:focus-visible { outline: 2px solid #246747; outline-offset: 2px; }
 
-/* JVM 调整弹窗：强制白色背景，去掉半透明叠层 */
-.jvm-adjust-dialog[data-slot="dialog-content"] {
+/* JVM 调整 / 导出弹窗：强制白色背景，去掉半透明叠层 */
+.jvm-adjust-dialog[data-slot="dialog-content"],
+.jvm-export-dialog[data-slot="dialog-content"] {
   background: #ffffff !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
-.jvm-adjust-dialog[data-slot="dialog-content"] [data-slot="dialog-footer"] {
+.jvm-adjust-dialog[data-slot="dialog-content"] {
+  width: min(1100px, calc(100vw - 2rem));
+  max-width: none;
+  max-height: min(90vh, 90dvh);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.jvm-adjust-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; min-height: 0; }
+.jvm-adjust-inputs, .jvm-adjust-preview { min-width: 0; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
+.jvm-adjust-preview { border-left: 1px solid #e1ebe3; padding-left: 20px; }
+.jvm-adjust-inputs .jvm-history { margin-top: 12px; }
+.jvm-preview-empty { margin: 8px 0; color: #7b8f81; }
+@media (max-width: 700px) {
+  .jvm-adjust-layout { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+  .jvm-adjust-inputs, .jvm-adjust-preview { overflow: visible; }
+  .jvm-adjust-preview { border-left: 0; border-top: 1px solid #e1ebe3; padding: 16px 0 0; }
+}
+.jvm-adjust-dialog[data-slot="dialog-content"] [data-slot="dialog-footer"],
+.jvm-export-dialog[data-slot="dialog-content"] [data-slot="dialog-footer"] {
   background: #f7f9f7 !important;
 }
 

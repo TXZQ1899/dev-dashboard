@@ -1,5 +1,6 @@
 export type InferredPort = { port: number; address: string; protocol: 'tcp'; confidence: 'INFERRED'; basis: string };
-export type Process = { pid: number; ppid: number; user: string; name: string; kind: string; startedAt: string; elapsedSeconds: number; command: string; cpuPercent?: number; memPercent?: number; rssKB?: number; vszKB?: number; ports?: number[]; inferredPorts?: InferredPort[]; system?: boolean };
+export type DockerProcessListeners = { containerId: string; networkNamespace: string; startTicks: string; listenerStatus: 'observed'; listeners: {address: string; port: number; protocol: 'tcp'; confidence: 'EXACT'}[]; publishedPorts: {containerPort: number; hostIp: string; hostPort: number}[] };
+export type Process = { pid: number; ppid: number; user: string; name: string; kind: string; startedAt: string; elapsedSeconds: number; command: string; cpuPercent?: number; memPercent?: number; rssKB?: number; vszKB?: number; ports?: number[]; dockerListeners?: DockerProcessListeners; inferredPorts?: InferredPort[]; system?: boolean };
 export type Route = { domains: string[]; listen: string[]; uri: string; directive: string; target: string; upstream: string; file?: string; instance?: string; backends: {host: string; port: string | null; resolution: string}[] };
 export type AppPort = { app: string; kind: string; port: number; addresses: string[]; pids: number[]; candidatePids?: number[]; ownershipConfidence?: 'INFERRED' | 'AMBIGUOUS' | 'UNKNOWN'; basis?: string };
 export type Webapp = { name: string; mtime: string | null };
@@ -8,7 +9,7 @@ export type ServerUsage = { cpuPercent: number; memPercent: number; memTotalMB: 
 export type DockerInventory = { status: 'complete' | 'partial' | 'failed' | 'not_available'; containers: {id: string; name: string; image: string; initPid: number; command: string; ports: {containerPort: string; hostIp: string; hostPort: string}[]}[] };
 export type KubernetesProcess = {pid: number; startTicks: string; podUid: string; containerId: string | null; networkNamespace: string; confidence: 'EXACT'; basis: string; podName?: string; namespace?: string; containerName?: string; image?: string; listeners: {address: string; port: number; protocol: 'tcp'; confidence: 'EXACT'}[]; listenerStatus: 'observed' | 'unknown' | 'not_collected'};
 export type KubernetesInventory = {status: 'complete' | 'partial' | 'failed' | 'not_collected'; processes: KubernetesProcess[]; warnings: string[]};
-export type Inspection = { sudoStatus?: string; configurationCount?: number; configurationVersion?: string; checkedAt: string; loginStatus: string; reason: string; account?: string; processStatus: string; processes: Process[]; appPorts?: AppPort[]; portStatus?: 'complete' | 'failed' | 'not_collected'; docker?: DockerInventory; kubernetes?: KubernetesInventory; webapps?: Webapps; nginxStatus: string; nginxRoutes: Route[]; warnings: string[]; serverUsage?: ServerUsage; attempts?: {account: string; reason: string}[] };
+export type Inspection = { sudoStatus?: string; configurationCount?: number; configurationVersion?: string; checkedAt: string; loginStatus: string; reason: string; account?: string; processStatus: string; processes: Process[]; appPorts?: AppPort[]; portStatus?: 'complete' | 'failed' | 'not_collected'; dockerProcessListeners?: {status: 'complete' | 'partial' | 'failed' | 'not_collected'; checked: number; observed: number; truncated?: boolean}; docker?: DockerInventory; kubernetes?: KubernetesInventory; webapps?: Webapps; nginxStatus: string; nginxRoutes: Route[]; warnings: string[]; serverUsage?: ServerUsage; attempts?: {account: string; reason: string}[] };
 export type Asset = { id: string; ip: string; hostname: string; inspection?: Inspection };
 // 把 location 修饰符翻译成给非 Nginx 读者看的匹配说明；无法识别时返回空串。
 export function locationHint(uri: string): string {
@@ -297,7 +298,7 @@ export function filterProcesses(rows: ProcessRow[], query: string, duration: Dur
 export function matchesProcessQuery(row: ProcessRow, query: string) {
   const words=query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if(!words.length)return true;
-  const ports=[...(row.process.ports||[]),...(row.process.inferredPorts||[]).map(p=>p.port)].join(' ');
+  const ports=[...(row.process.ports||[]),...(row.process.inferredPorts||[]).map(p=>p.port),...(row.process.dockerListeners?.listeners||[]).map(p=>p.port),...(row.process.dockerListeners?.publishedPorts||[]).map(p=>p.hostPort)].join(' ');
   const haystack=`${row.process.pid} ${row.process.name} ${row.name} ${ports} ${row.process.command} ${row.docker?.container.name||''} ${row.docker?.container.image||''}`.toLowerCase();
   return words.every(word=>haystack.includes(word));
 }

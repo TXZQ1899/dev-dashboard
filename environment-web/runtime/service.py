@@ -214,6 +214,9 @@ class Service:
         (DATA / 'versions').mkdir(exist_ok=True)
         if (DATA/'secrets/cookies.json').exists(): write(DATA/'secrets/cookies.json', credentials())
         self.lock = threading.RLock()
+        try: from kong_log_scheduled_sync import Scheduler as KongLogScheduler
+        except ModuleNotFoundError: from runtime.kong_log_scheduled_sync import Scheduler as KongLogScheduler
+        self.kong_log_scheduler = KongLogScheduler(DATA)
         self.nginx_export_job = None
         self.git_check_job = {'status': 'idle'}
         self.collection_inputs = {}
@@ -272,6 +275,7 @@ class Service:
             write(DATA/'checks/latest.json', self.check_job)
             write(DATA/'checks'/self.check_job['id']/'job.json', self.check_job)
         self.jvm_cancel = threading.Event()
+        self.devops_jvm_lock = threading.Lock()
         self.jvm_job = read(DATA/'jvm/latest.json')
         if self.jvm_job and self.jvm_job.get('status') == 'running':
             self.jvm_job.update(status='failed', phase='容器重启，JVM 堆分析已中断', finishedAt=now())
@@ -659,6 +663,21 @@ class Service:
         validate(folder)
         return folder
 
+    def runtime_snapshot(self, identifier, name):
+        """Read one immutable, ready version; callers pin all reads to its ID."""
+        if not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', identifier):
+            raise ValueError('无效版本')
+        if name not in FILES + OPTIONAL_FILES:
+            raise ValueError('不支持的快照')
+        folder = DATA/'versions'/identifier
+        report = read(folder/'version.json')
+        if not report or report.get('status') != 'ready':
+            raise ValueError('数据版本不可用')
+        value = read(folder/name, OPTIONAL_DEFAULTS.get(name))
+        if value is None:
+            raise ValueError('快照缺失')
+        return value
+
     def git_check_state(self):
         with self.lock:
             return {'job': dict(self.git_check_job), 'result': read(DATA/'checks/git-address/latest.json')}
@@ -695,60 +714,158 @@ class Service:
             threading.Thread(target=run, daemon=True).start()
             return dict(self.git_check_job)
 
+    def kong_cache_scope(self, unit_id):
+        if not isinstance(unit_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', unit_id): raise ValueError('无效部署单元')
+        import sys
+        directory = str(APP/'runtime'/'environment_inspection')
+        if directory not in sys.path: sys.path.insert(0, directory)
+        import kong_scan
+        data = self.catalog_store.read(unit_id=unit_id, environment='UNIDENTIFIED', presence='present')
+        units = self.catalog_store.read(query=data.get('unitName') or '', category='Kong', page_size=100).get('units', [])
+        if data.get('unitType') != 'MIDDLEWARE' or not any(u.get('id') == unit_id and u.get('appType') == 'Kong' for u in units): raise ValueError('仅 Kong 部署单元支持刷新')
+        ips = {x.get('ip') for x in data.get('instances', []) if x.get('ip')}
+        scopes = [(env, ip) for env, hosts in kong_scan.GATEWAYS.items() for ip in hosts if ip in ips]
+        if len(ips) != 1 or len(scopes) != 1: raise ValueError('此单元无法唯一对应已配置的 Kong 网关')
+        return scopes[0]
+
+    def kong_cache_status(self, unit_id):
+        environment, host = self.kong_cache_scope(unit_id)
+        import kong_scan
+        cached = kong_scan.read_cache(environment, host)
+        with self.lock:
+            job = deepcopy(getattr(self, 'kong_cache_jobs', {}).get(host))
+        return {'gateway':host, 'environment':environment, 'observedAt':cached.get('observedAt') if cached else None, 'job':job}
+
+    def refresh_kong_cache(self, unit_id):
+        environment, host = self.kong_cache_scope(unit_id)
+        import kong_scan
+        with self.lock:
+            if not hasattr(self, 'kong_cache_jobs'): self.kong_cache_jobs = {}
+            if self.kong_cache_jobs.get(host, {}).get('status') == 'running': return self.kong_cache_status(unit_id)
+            self.kong_cache_jobs[host] = {'status':'running', 'message':'正在读取网关配置'}
+        def worker():
+            def progress(message):
+                with self.lock: self.kong_cache_jobs[host]['message'] = message[:300]
+            try:
+                result = kong_scan.scan_kong(environment, [], progress=progress, force_refresh=True, only_host=host, use_cache=True)
+                ok = result['queried'] == 1
+                with self.lock: self.kong_cache_jobs[host] = {'status':'complete' if ok else 'failed', 'message':'缓存刷新完成' if ok else '；'.join(result['warnings'])[:500] or '刷新失败，保留旧缓存'}
+            except Exception:
+                with self.lock: self.kong_cache_jobs[host] = {'status':'failed', 'message':'刷新失败，保留旧缓存'}
+        threading.Thread(target=worker, daemon=True, name='kong-cache-refresh').start()
+        return self.kong_cache_status(unit_id)
+
     def environment_check_state(self, identifier):
         if not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', identifier):
             raise ValueError('无效巡检任务 ID')
-        with self.lock:
-            job = read(DATA/'checks'/identifier/'environment-job.json')
-            if not job: raise ValueError('巡检任务不存在')
-            folder = DATA/'checks'/identifier/'inspection'
-            return {'job': job, 'reportReady': job.get('status') != 'running' and (folder/'巡检结果.xlsx').is_file() and (folder/'inspection-status.json').is_file()}
+        # Job files are atomically replaced by save_environment_check(). Reading
+        # them must not wait behind unrelated work holding the service lock.
+        job = read(DATA/'checks'/identifier/'environment-job.json')
+        if not job: raise ValueError('巡检任务不存在')
+        folder = DATA/'checks'/identifier/'inspection'
+        return {'job': job, 'reportReady': job.get('status') != 'running' and (folder/'巡检结果.xlsx').is_file() and (folder/'inspection-status.json').is_file()}
+
+    def environment_check_history(self, unit_id, environment, before=None, limit=20):
+        if not isinstance(unit_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', unit_id) or environment not in REQUEST_ENVIRONMENTS:
+            raise ValueError('无效部署单元或环境')
+        if before is not None and (not isinstance(before, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', before)):
+            raise ValueError('无效历史游标')
+        if type(limit) is not int or not 1 <= limit <= 50: raise ValueError('无效历史条数')
+        root = DATA/'checks'
+        if not root.is_dir(): return {'jobs':[], 'nextCursor':None}
+        jobs = []
+        for folder in sorted(root.iterdir(), key=lambda p:p.name, reverse=True):
+            identifier = folder.name
+            if before and identifier >= before: continue
+            if not re.fullmatch(r'[A-Za-z0-9-]{1,80}', identifier) or folder.is_symlink() or not folder.is_dir(): continue
+            try:
+                job = read(folder/'environment-job.json')
+                if not isinstance(job, dict) or job.get('id') != identifier or job.get('unitId') != unit_id or job.get('environment') != environment: continue
+                report = folder/'inspection'
+                jobs.append({'id':identifier, 'startedAt':job.get('startedAt'), 'finishedAt':job.get('finishedAt'),
+                    'status':job.get('status'), 'sourceVersion':job.get('sourceVersion'),
+                    'selectedItems':job.get('selectedItems') or [x.get('name') for x in job.get('items', []) if isinstance(x, dict) and x.get('status') != 'skipped' and x.get('name') != '生成 Excel 报告'],
+                    'reportReady':job.get('status') != 'running' and (report/'巡检结果.xlsx').is_file() and (report/'inspection-status.json').is_file()})
+                if len(jobs) > limit: break
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+        return {'jobs':jobs[:limit], 'nextCursor':jobs[limit-1]['id'] if len(jobs) > limit else None}
+
+    def active_environment_check(self, unit_id, environment):
+        if not isinstance(unit_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', unit_id) or environment not in REQUEST_ENVIRONMENTS:
+            raise ValueError('无效部署单元或环境')
+        job = read(DATA/'checks/environment-latest.json')
+        if not job or job.get('status') != 'running' or job.get('unitId') != unit_id or job.get('environment') != environment:
+            return {'job': None}
+        return self.environment_check_state(job.get('id'))
+
+    def environment_check_preview(self, unit_id, environment):
+        from application_check import ips
+        if not isinstance(unit_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', unit_id) or environment not in REQUEST_ENVIRONMENTS:
+            raise ValueError('无效部署单元或环境')
+        data = self.catalog_query({'unitId':[unit_id], 'environment':[environment], 'presence':['present']})
+        if data.get('unitType') != 'APPLICATION': raise ValueError('仅应用部署单元支持环境巡检')
+        if not data.get('activeSnapshot', {}).get('matchesCatalog'): raise ValueError('目录与当前快照不同，请先更新部署单元')
+        rows = data.get('instances', [])
+        if not rows: raise ValueError('该环境没有可巡检的部署实例')
+        source = data['activeSnapshot']['version']
+        snapshot = read(DATA/'versions'/source/'jumpserver-snapshot.json', {})
+        targets, nodes = [], []
+        for row in rows:
+            observation = row.get('processObservation') or {}
+            assets = [asset for asset in snapshot.get('assets', []) if row.get('ip') in ips(asset.get('ip'))]
+            pid = observation.get('pid')
+            processes = [process for process in (assets[0].get('inspection') or {}).get('processes', []) if process.get('pid') == pid] if len(assets) == 1 else []
+            valid = observation.get('status') == 'MATCHED' and len(processes) == 1 and bool(observation.get('startedAt')) and processes[0].get('startedAt') == observation.get('startedAt')
+            item = {'instanceId':row['id'], 'ip':row.get('ip'), 'pid':pid if valid else None, 'name':'TCP 上下游检测',
+                    'status':'pending' if valid else 'unresolved', 'reason':None if valid else observation.get('reason', '进程或资产未能唯一确认')}
+            nodes.append(item)
+            targets.append({'instanceId':row['id'], 'ip':row.get('ip'), 'assetId':assets[0]['id'] if valid else None,
+                            'pid':pid if valid else None, 'startedAt':observation.get('startedAt') if valid else None,
+                            'ports':observation.get('ports', []) if valid else [],
+                            'reason':None if valid else item['reason']})
+        keys = [(target['assetId'], target['pid']) for target in targets if target['assetId']]
+        for index, target in enumerate(targets):
+            if target['assetId'] and keys.count((target['assetId'], target['pid'])) > 1:
+                target.update(assetId=None, pid=None, startedAt=None, ports=[], reason='多个部署实例对应同一进程，关联待确认')
+                nodes[index].update(status='unresolved', reason=target['reason'], pid=None)
+        return data, targets, nodes
 
     def start_environment_check(self, payload):
-        from application_check import ips
         unit_id, environment = payload.get('unitId'), payload.get('environment')
         if not isinstance(unit_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', unit_id) or environment not in REQUEST_ENVIRONMENTS:
             raise ValueError('无效部署单元或环境')
         with self.lock:
-            if self.environment_check_job and self.environment_check_job.get('status') == 'running': raise ValueError('已有环境巡检任务正在运行')
+            if self.environment_check_job and self.environment_check_job.get('status') == 'running':
+                if self.environment_check_job.get('unitId') == unit_id and self.environment_check_job.get('environment') == environment:
+                    return {'job':deepcopy(self.environment_check_job)}
+                raise ValueError('已有环境巡检任务正在运行')
             if self.check_job and self.check_job.get('status') == 'running': raise ValueError('请等待当前应用检测完成')
             if self.files_lock.locked() or self.archive_job and self.archive_job.get('status') == 'running': raise ValueError('请等待应用文件读取或下载完成')
             if self.job and self.job.get('status') == 'running' or any(j.get('status') == 'running' for j in self.extra_jobs): raise ValueError('请等待当前采集或版本切换完成')
-            data = self.catalog_query({'unitId':[unit_id], 'environment':[environment], 'presence':['present']})
-            if data.get('unitType') != 'APPLICATION': raise ValueError('仅应用部署单元支持环境巡检')
-            if not data.get('activeSnapshot', {}).get('matchesCatalog'): raise ValueError('目录与当前快照不同，请先更新部署单元')
-            rows = data.get('instances', [])
-            if not rows: raise ValueError('该环境没有可巡检的部署实例')
+            data, targets, nodes = self.environment_check_preview(unit_id, environment)
             source = data['activeSnapshot']['version']
-            snapshot = read(DATA/'versions'/source/'jumpserver-snapshot.json', {})
-            targets, nodes = [], []
-            for row in rows:
-                observation = row.get('processObservation') or {}
-                assets = [asset for asset in snapshot.get('assets', []) if row.get('ip') in ips(asset.get('ip'))]
-                pid = observation.get('pid')
-                processes = [process for process in (assets[0].get('inspection') or {}).get('processes', []) if process.get('pid') == pid] if len(assets) == 1 else []
-                valid = observation.get('status') == 'MATCHED' and len(processes) == 1 and bool(observation.get('startedAt')) and processes[0].get('startedAt') == observation.get('startedAt')
-                item = {'instanceId':row['id'], 'ip':row.get('ip'), 'pid':pid if valid else None, 'name':'TCP 上下游检测',
-                        'status':'pending' if valid else 'unresolved', 'reason':None if valid else observation.get('reason', '进程或资产未能唯一确认')}
-                nodes.append(item)
-                targets.append({'instanceId':row['id'], 'ip':row.get('ip'), 'assetId':assets[0]['id'] if valid else None,
-                                'pid':pid if valid else None, 'startedAt':observation.get('startedAt') if valid else None,
-                                'ports':observation.get('ports', []) if valid else [],
-                                'reason':None if valid else item['reason']})
-            keys = [(target['assetId'], target['pid']) for target in targets if target['assetId']]
-            for index, target in enumerate(targets):
-                if target['assetId'] and keys.count((target['assetId'], target['pid'])) > 1:
-                    target.update(assetId=None, pid=None, startedAt=None, ports=[], reason='多个部署实例对应同一进程，关联待确认')
-                    nodes[index].update(status='unresolved', reason=target['reason'], pid=None)
+            names = ['Nginx', '配置引用', 'Kong网关', 'API 流量', 'DNS', '进程与 JVM', '日志采集与分析', '应用配置与关联组件', 'Dubbo', 'TCP 检查']
+            selected = payload.get('items')
+            duration = payload.get('tcpDuration', 300)
+            traffic_days = payload.get('apiTrafficDays', 1)
+            if type(traffic_days) is not int or traffic_days not in (1,2,3,7,14,21,30): raise ValueError('无效 API 流量分析范围')
+            node_ids = payload.get('tcpNodeIds', [])
+            if not isinstance(selected, list) or not selected or any(not isinstance(x, str) or x not in names for x in selected) or len(set(selected)) != len(selected): raise ValueError('请选择有效巡检项目')
+            if type(duration) is not int or duration not in (30, 60, 120, 300): raise ValueError('无效 TCP 巡检时长')
+            if not isinstance(node_ids, list) or any(not isinstance(x, str) for x in node_ids) or len(set(node_ids)) != len(node_ids) or not set(node_ids).issubset({n['instanceId'] for n in nodes}): raise ValueError('无效 TCP 巡检节点')
+            if 'TCP 检查' in selected and not node_ids: raise ValueError('请选择 TCP 巡检节点')
+            for node in nodes:
+                if 'TCP 检查' not in selected or node['instanceId'] not in node_ids: node.update(status='skipped', reason='未选择 TCP 巀检')
             identifier = datetime.now(TZ).strftime('%Y%m%d-%H%M%S-%f')
             app_id = data.get('appId')
             if not app_id: raise ValueError('部署单元没有可确认的来源应用 ID')
-            names = ['Nginx', '配置引用', 'Kong', 'DNS', '进程与 JVM', '日志采集与分析', '应用配置与关联组件', 'Dubbo', '300 秒 TCP 检查', '目标服务器资源', '生成 Excel 报告']
             self.environment_check_job = {'id':identifier, 'status':'running', 'unitId':unit_id, 'unitName':data.get('unitName'),
                 'appId':str(app_id), 'environment':environment, 'sourceVersion':source, 'startedAt':now(),
-                'items':[{'name':name, 'status':'unknown', 'reason':'历史资源分析尚未实现'} if name == '目标服务器资源' else {'name':name, 'status':'pending'} for name in names], 'nodes':nodes, 'events':[]}
+                'items':[{'name':name, 'status':'pending' if name in selected else 'skipped'} for name in names] + [{'name':'生成 Excel 报告', 'status':'pending'}], 'selectedItems':selected, 'tcpDuration':duration, 'apiTrafficDays':traffic_days, 'tcpNodeIds':node_ids, 'nodes':nodes, 'events':[]}
             targets_path = DATA/'checks'/identifier/'inspection-targets.json'
             write(targets_path, targets)
+            write(DATA/'checks'/identifier/'tcp-targets.json', [t for t in targets if t['instanceId'] in node_ids])
             self.save_environment_check()
             threading.Thread(target=self.work_environment_check, args=(identifier,), daemon=True, name='environment-check').start()
             return {'job':deepcopy(self.environment_check_job)}
@@ -774,7 +891,7 @@ class Service:
         output = folder/'inspection'
         command = [sys.executable, str(APP/'runtime'/'environment_inspection'/'run.py'),
             '--app-id',job['appId'], '--environment',job['environment'], '--version',job['sourceVersion'],
-            '--targets',str(folder/'inspection-targets.json'), '--output',str(output)]
+            '--targets',str(folder/'inspection-targets.json'), '--tcp-targets',str(folder/'tcp-targets.json'), '--tcp-duration',str(job['tcpDuration']), '--api-traffic-days',str(job.get('apiTrafficDays', 1)), '--items',json.dumps(job['selectedItems'], ensure_ascii=False), '--output',str(output)]
         groups = {'Nginx 与配置引用': [('Nginx', 'Nginx'), ('配置引用', '配置引用')],
                   '进程与 JVM、日志分析': [('进程与 JVM', '当前进程 '), ('日志采集与分析', '应用日志 ')]}
         try:
@@ -787,7 +904,7 @@ class Service:
                     job = self.environment_check_job
                     name = event.get('name')
                     entries = groups.get(name, [(name, None)])
-                    indexes = [(i, prefix) for selected, prefix in entries for i, item in enumerate(job['items']) if item['name'] == selected]
+                    indexes = [(i, prefix) for selected, prefix in entries for i, item in enumerate(job['items']) if item['name'] == selected and item['status'] != 'skipped']
                     if event.get('event') == 'stage' and indexes:
                         for index, _ in indexes: job['items'][index]['status'] = 'running'
                         job['currentIndex'] = indexes[0][0]
@@ -818,7 +935,7 @@ class Service:
                     for item in job['items']:
                         if item['status'] in ('running', 'pending'): item.update(status='unknown', reason='该检查未执行')
                     incomplete = any(len(row) > 1 and str(row[1]).upper() in ('FAILED', 'UNKNOWN', 'PARTIAL') for row in rows)
-                    job['status'] = 'complete' if not incomplete and all(item['status'] == 'complete' for item in job['items']) else 'partial'
+                    job['status'] = 'complete' if not incomplete and all(item['status'] in ('complete', 'skipped') for item in job['items']) else 'partial'
                     job.update(finishedAt=now(), results=rows)
                 for node in job['nodes']:
                     if node['status'] in ('running', 'pending'): node.update(status='unknown', reason='TCP 检查未完成')
@@ -962,6 +1079,8 @@ class Service:
             return self.application_check_state(identifier)
 
     def jvm_analysis_state(self, identifier=None):
+        from jvm_heap import displayed_heap_sizing
+
         with self.lock:
             if identifier is None:
                 job = self.jvm_job
@@ -971,11 +1090,61 @@ class Service:
                 job = read(DATA/'jvm'/identifier/'job.json')
                 if not job: raise ValueError('JVM 分析任务不存在')
             report = read(DATA/'jvm'/job['id']/'report.json') if job else None
-            return {'job': deepcopy(job), 'report': report, 'recommendation': (report or {}).get('heapSizing')}
+            return {'job': deepcopy(job), 'report': report,
+                    'recommendation': displayed_heap_sizing(report, job['id']) if job else None}
+
+    def devops_jvm_adjustment(self, payload):
+        from devops_jvm import DevopsJvm
+        unit_id, environment = payload.get('unitId'), payload.get('environment')
+        xms, xmx = payload.get('xmsNew') or '', payload.get('xmxNew') or ''
+        gc_path = payload.get('gcLogPath') or '' if payload.get('addGc') is True else ''
+        if payload.get('addGc') is True and not gc_path: raise ValueError('请填写 GC 日志文件绝对路径')
+        if not isinstance(gc_path, str): raise ValueError('GC 日志路径无效')
+        if not isinstance(unit_id, str) or not isinstance(xms, str) or not isinstance(xmx, str):
+            raise ValueError('请求参数无效')
+        if len(xms) > 32 or len(xmx) > 32: raise ValueError('堆大小格式无效')
+        with self.devops_jvm_lock:
+            unit = self.catalog_store.read(unit_id=unit_id, environment=environment, presence='present')
+            app_id = unit.get('appId')
+            if unit.get('unitType') != 'APPLICATION' or not re.fullmatch(r'\d+', str(app_id or '')):
+                raise ValueError('部署单元没有唯一的 DevOps 应用身份')
+            client = DevopsJvm((credentials().get('devops') or {}).get('value'))
+            targets, digest = client.plan(str(app_id), environment, xms, xmx, gc_path)
+            public = lambda t: {k:t[k] for k in ('ip','deploy','resource','beforeXms','beforeXmx','afterXms','afterXmx','gcAdded')}
+            if payload.get('action') == 'preview':
+                return {'appId':str(app_id), 'environment':environment, 'token':digest, 'instances':[public(t) for t in targets]}
+            if payload.get('action') != 'apply' or payload.get('token') != digest:
+                raise ValueError('配置或实例已变化，请重新预览')
+            results = []
+            for index, target in enumerate(targets):
+                result = public(target)
+                try:
+                    current = client.page(target['resource'])
+                    if current != target['rows']: raise ValueError('提交前配置已变化，请重新预览')
+                    if [row for _, row in current] == target['changed']:
+                        result['status'] = 'unchanged'; results.append(result); continue
+                    client.save(target['changed'])
+                    after = client.page(target['resource'])
+                    if [row for _, row in after] != target['changed']:
+                        raise ValueError('提交后回读不一致，请检查 DevOps 配置')
+                    result['status'] = 'updated'
+                    try:
+                        self.catalog_store.save_jvm_adjustment({'unitId':unit_id, 'environment':environment,
+                            'ip':target['ip'], 'currentJvmConfig':f"-Xms{target['beforeXms']} -Xmx{target['beforeXmx']}",
+                            'xmsNew':xms, 'xmxNew':xmx, 'note':'\n'.join(filter(None, [payload.get('note'), '追加 GC 参数：' + ' '.join(target['gcAdded']) if target['gcAdded'] else None])), 'source':'DEVOPS'})
+                    except Exception:
+                        result['warning'] = 'DevOps 已更新，但调整记录保存失败'
+                except Exception as exc:
+                    result.update(status='unknown', error=str(exc) if isinstance(exc, ValueError) else '更新结果不确定，请检查 DevOps')
+                    results.append(result)
+                    results.extend({**public(t), 'status':'not_attempted'} for t in targets[index+1:])
+                    break
+                results.append(result)
+            return {'appId':str(app_id), 'environment':environment, 'instances':results}
 
     def jvm_process_history(self, asset_id, pid, history_only=False):
         """Restore sizing evidence for the current JVM or a read-only archived JVM."""
-        from jvm_heap import heap_sizing_recommendation
+        from jvm_heap import displayed_heap_sizing
 
         with self.lock:
             source, start = None, None
@@ -1019,12 +1188,7 @@ class Service:
                     state.update(job={**job, 'processStartedAt': job_start}, report=report)
                 if not report:
                     continue
-                recommendation = report.get('heapSizing')
-                if not recommendation:
-                    recommendation = heap_sizing_recommendation({**report, 'taskId': identifier})
-                    if recommendation:
-                        report['heapSizing'] = recommendation
-                        write(report_file, report)
+                recommendation = displayed_heap_sizing(report, identifier)
                 if recommendation:
                     state['recommendation'] = recommendation
                     break
@@ -1473,16 +1637,20 @@ class Service:
         if result is None: raise ValueError('该版本未保存此资产的 Nginx 原始配置')
         return result
 
-    def update_asset_root_password(self, asset_id, password):
-        """Store one user-supplied root password so the next inspection can su -l with it.
+    def update_asset_elevation(self, asset_id, method, password=None):
+        """Store one operator-chosen elevation method so the next inspection uses it.
 
-        Writes only this asset's IP entry in the password map; collection then tries the
-        mapped su password first and falls back to the normal probe (re-marking
-        password_error if the new password is also wrong).
+        `su` stores the supplied root password; `sudo-su` stores no password and
+        makes the next inspection retry `sudo su` with the configured folidev
+        password. Writes only this asset's IP entry in the password map;
+        collection tries the mapped method first and falls back to the normal
+        probe (re-marking password_error if it also fails).
         """
         if not isinstance(asset_id, str) or not re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', asset_id):
             raise ValueError('无效的资产 ID')
-        if not isinstance(password, str) or not password or len(password) > 4096 or any(c in password for c in ('\r','\n','\x00')):
+        if method not in ('su', 'sudo-su'):
+            raise ValueError('无效的提权方式')
+        if method == 'su' and (not isinstance(password, str) or not password or len(password) > 4096 or any(c in password for c in ('\r','\n','\x00'))):
             raise ValueError('root 密码格式无效')
         with self.lock:
             current = read(DATA/'current.json')
@@ -1493,7 +1661,8 @@ class Service:
             ip = next((a.get('ip') for a in snapshot.get('assets', []) if a.get('id') == asset_id and a.get('ip')), None)
             if not ip: raise ValueError('当前数据版本不存在此资产')
             ip_map = read(DATA/'secrets/ip-password-map.json', {})
-            ip_map[ip] = {'method':'su', 'password':password, 'status':'normal', 'updatedAt':now()}
+            ip_map[ip] = {'method': method, 'password': password if method == 'su' else None,
+                          'status': 'normal', 'updatedAt': now()}
             write(DATA/'secrets/ip-password-map.json', ip_map)
 
     def ip_login_info(self, ip):
@@ -1543,9 +1712,9 @@ class Service:
                 'source': 'ip-password-map',
             }
             if status == 'password_error':
-                info['note'] = '提权失败，仅普通用户；采集时先尝试免密 sudo su，其他方式暂不重试，可在 JumpServer 页面“单独采集”时输入新 root 密码后重试'
+                info['note'] = '提权失败，仅普通用户；采集时先尝试免密 sudo su，其他方式暂不重试，可在 JumpServer 页面“单独采集”时选择 sudo su 或输入新 root 密码后重试'
             elif status == 'normal' and method == 'sudo-su':
-                info['note'] = '采集时优先尝试免密 sudo su 提权到 root'
+                info['note'] = '采集时优先尝试免密 sudo su，需要密码时使用已保存的 folidev 密码提权到 root'
             elif status == 'normal' and method in ('sudo-i', 'su'):
                 info['note'] = f'采集时使用 {method} 提权到 root；密码来自最近一次成功的提权或手动配置'
             else:
@@ -1557,17 +1726,66 @@ class Service:
     def nginx_export_status(self):
         with self.lock:
             current = read(DATA/'current.json', {}).get('id')
+            try:
+                from nginx_export_selection import select_export
+            except ModuleNotFoundError:
+                from runtime.nginx_export_selection import select_export
+            manifest = select_export(DATA, current)
             result = None
-            if current and re.fullmatch(r'[A-Za-z0-9-]{1,80}', current):
-                manifest = read(DATA/'nginx-exports'/current/'latest.json', {})
-                identifier = manifest.get('id', '')
-                if re.fullmatch(r'export-[a-f0-9]{32}', identifier) and all(
-                    (DATA/'nginx-exports'/current/identifier/name).is_file() for name in NGINX_EXPORT_FILES
-                ):
-                    result = {**manifest, 'downloads': {
-                        name: f'/api/settings/nginx-export/{current}/{identifier}/{name}' for name in NGINX_EXPORT_FILES
-                    }}
+            if manifest:
+                version, identifier = manifest['sourceVersion'], manifest['id']
+                result = {**manifest, 'downloads': {
+                    name: f'/api/settings/nginx-export/{version}/{identifier}/{name}' for name in NGINX_EXPORT_FILES
+                }}
             return {'job': self.nginx_export_job, 'result': result, 'sourceVersion': current}
+
+    def nginx_export_environments(self, expected_version):
+        with self.lock:
+            current = read(DATA/'current.json', {}).get('id')
+            if not isinstance(expected_version, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', expected_version) or (expected_version != current and expected_version != (self.nginx_export_status().get('result') or {}).get('sourceVersion')):
+                raise ValueError('导出版本已变化，请刷新页面')
+            current = expected_version
+            folder = DATA/'versions'/current
+            if read(folder/'version.json', {}).get('status') != 'ready':
+                raise ValueError('当前数据版本未就绪')
+            snapshot = read(folder/'snapshot.json')
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get('apps'), list):
+                raise ValueError('应用快照不可用')
+            entries = set()
+            for app in snapshot['apps']:
+                app_id = str(app.get('id') or '').strip()
+                if not app_id: continue
+                for environment in REQUEST_ENVIRONMENTS:
+                    for deployment in app.get('envs', {}).get(environment, []):
+                        try:
+                            ip = str(ipaddress.ip_address(str(deployment.get('ip') or '').strip()))
+                            port = int(deployment.get('port') or app.get('port') or 0)
+                        except (ValueError, TypeError):
+                            continue
+                        if 1 <= port <= 65535:
+                            entries.add((ip, port, app_id, environment))
+            return {'sourceVersion': current, 'deployments': [
+                {'ip': ip, 'port': port, 'appId': app_id, 'environment': environment}
+                for ip, port, app_id, environment in sorted(entries)
+            ]}
+
+    def nginx_export_processes(self, expected_version):
+        try:
+            from api_monitoring_processes import classify_endpoints
+        except ModuleNotFoundError:
+            from runtime.api_monitoring_processes import classify_endpoints
+        with self.lock:
+            current = read(DATA/'current.json', {}).get('id')
+            if not isinstance(expected_version, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', expected_version) or (expected_version != current and expected_version != (self.nginx_export_status().get('result') or {}).get('sourceVersion')):
+                raise ValueError('导出版本已变化')
+            current = expected_version
+            folder = DATA/'versions'/current
+            if read(folder/'version.json', {}).get('status') != 'ready':
+                raise ValueError('当前数据版本未就绪')
+            snapshot = read(folder/'jumpserver-snapshot.json')
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get('assets'), list):
+                raise ValueError('进程快照不可用')
+            return {'sourceVersion': current, 'endpoints': classify_endpoints(snapshot)}
 
     def start_nginx_export(self, expected_version):
         with self.lock:
@@ -2410,6 +2628,8 @@ class Service:
 
     def boot(self):
         # A container restart terminates previous jobs but retains its /tmp layer.
+        for stale in (DATA/'checks').glob('kong-analysis-*'):
+            if stale.is_dir() and not stale.is_symlink():shutil.rmtree(stale,ignore_errors=True)
         for prefix in ('envscope-web-','envscope-input-','envscope-cookie-','envscope-topology-'):
             for stale in Path(tempfile.gettempdir()).glob(prefix+'*'):
                 if stale.is_dir(): shutil.rmtree(stale,ignore_errors=True)
@@ -2418,6 +2638,7 @@ class Service:
             self.backend=self.launch(APP,3101)
         else:self.activate(folder.name)
         threading.Thread(target=self.scheduler,daemon=True).start()
+        threading.Thread(target=self.kong_log_scheduler.loop,daemon=True,name='kong-log-scheduler').start()
         if self.catalog_store.configured:
             threading.Thread(target=self.catalog_loop, daemon=True, name='catalog-worker').start()
 
@@ -2485,6 +2706,32 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed_host():return self.json(403,{'error':'仅允许本机访问'})
         request_path = urlsplit(self.path).path
+        if request_path == '/api/runtime-snapshots/current':
+            current = read(DATA/'current.json', {})
+            identifier = current.get('id')
+            report = read(DATA/'versions'/str(identifier)/'version.json', {}) if isinstance(identifier, str) and re.fullmatch(r'[A-Za-z0-9-]{1,80}', identifier) else {}
+            if report.get('status') != 'ready':
+                return self.json(503, {'error':'当前数据版本尚未就绪'})
+            return self.json(200, {'version':identifier})
+        if request_path.startswith('/api/runtime-snapshots/'):
+            parts = request_path[len('/api/runtime-snapshots/'):].split('/')
+            if len(parts) != 2: return self.json(404, {'error':'快照不存在'})
+            try:
+                return self.json(200, self.server.service.runtime_snapshot(*parts))
+            except (OSError, ValueError, json.JSONDecodeError):
+                return self.json(404, {'error':'快照或数据版本不可用'})
+        if request_path == '/api/settings/kong-log-schedule':
+            return self.json(200, self.server.service.kong_log_scheduler.view())
+        if request_path == '/api/api-monitoring/processes':
+            try:
+                return self.json(200, self.server.service.nginx_export_processes(parse_qs(urlsplit(self.path).query).get('version', [None])[0]))
+            except (OSError, ValueError):
+                return self.json(409, {'error': '无法读取当前版本的进程信息，请刷新页面'})
+        if request_path == '/api/api-monitoring/environments':
+            try:
+                return self.json(200, self.server.service.nginx_export_environments(parse_qs(urlsplit(self.path).query).get('version', [None])[0]))
+            except (OSError, ValueError):
+                return self.json(409, {'error': '无法读取当前版本的环境信息，请刷新页面'})
         if request_path == '/api/settings/nginx-export':
             return self.json(200, self.server.service.nginx_export_status())
         if request_path.startswith('/api/settings/nginx-export/'):
@@ -2608,9 +2855,19 @@ class Handler(BaseHTTPRequestHandler):
                     shutil.copyfileobj(source, self.wfile, 262144)
                 return
             except (ValueError, OSError): return self.json(404, {'error':'巡检报告不存在或尚未生成'})
+        if urlsplit(self.path).path == '/api/catalog/kong-cache':
+            try: return self.json(200, self.server.service.kong_cache_status(parse_qs(urlsplit(self.path).query).get('unitId',[None])[0]))
+            except (ValueError, CatalogError) as exc: return self.json(400, {'error':str(exc)})
         if urlsplit(self.path).path == '/api/catalog/environment-check':
             params = parse_qs(urlsplit(self.path).query)
-            try: return self.json(200, self.server.service.environment_check_state(params.get('id', [None])[0]))
+            try:
+                if 'id' in params: return self.json(200, self.server.service.environment_check_state(params['id'][0]))
+                if 'history' in params:
+                    return self.json(200, self.server.service.environment_check_history(params.get('unitId',[None])[0], params.get('environment',[None])[0], params.get('before',[None])[0]))
+                if 'preview' in params:
+                    data, _, nodes = self.server.service.environment_check_preview(params.get('unitId', [None])[0], params.get('environment', [None])[0])
+                    return self.json(200, {'unitName': data.get('unitName'), 'nodes': nodes})
+                return self.json(200, self.server.service.active_environment_check(params.get('unitId', [None])[0], params.get('environment', [None])[0]))
             except ValueError as exc: return self.json(404, {'error':str(exc)})
         if urlsplit(self.path).path == '/api/settings/application-jvm':
             params = parse_qs(urlsplit(self.path).query)
@@ -2680,6 +2937,12 @@ class Handler(BaseHTTPRequestHandler):
             payload=json.loads(self.rfile.read(length))
             if not isinstance(payload,dict):raise ValueError('请求格式无效')
             service=self.server.service
+            if self.path=='/api/settings/kong-log-schedule':
+                return self.json(200, service.kong_log_scheduler.settings(payload))
+            if self.path=='/api/settings/kong-log-schedule/delete-files':
+                return self.json(200, service.kong_log_scheduler.delete_files(payload.get('ip'),payload.get('files')))
+            if self.path=='/api/settings/kong-log-schedule/remote-directory':
+                return self.json(200, service.kong_log_scheduler.remote_directory(payload.get('ip')))
             if self.path=='/api/settings/nginx-export':
                 return self.json(202, service.start_nginx_export(payload.get('sourceVersion')))
             elif self.path=='/api/settings/git-address-check':
@@ -2711,7 +2974,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json(201, item)
                 except CatalogError as exc: return self.json(503, {'error': str(exc)})
                 except Exception: return self.json(503, {'error': 'JVM 调整记录保存失败，请稍后重试'})
+            elif self.path=='/api/catalog/devops-jvm':
+                return self.json(200, service.devops_jvm_adjustment(payload))
             elif self.path=='/api/settings/config':service.save_settings(payload)
+            elif self.path=='/api/catalog/kong-cache/refresh':
+                return self.json(202, service.refresh_kong_cache(payload.get('unitId')))
             elif self.path=='/api/catalog/environment-check':
                 return self.json(202,service.start_environment_check(payload))
             elif self.path=='/api/settings/application-check':
@@ -2734,10 +3001,12 @@ class Handler(BaseHTTPRequestHandler):
                 service.start(source, tenant_id=payload.get('tenantId'))
                 return self.json(200, service.status())
             elif self.path=='/api/settings/jumpserver-inspect':
-                # rootPassword 存在时先更新这台服务器在密码映射表中的记录，再按原流程开始单独采集。
+                # rootPassword / method 先更新这台服务器在密码映射表中的提权方式，再按原流程开始单独采集。
                 root_password = payload.get('rootPassword')
                 if root_password is not None:
-                    service.update_asset_root_password(payload.get('asset'), root_password)
+                    service.update_asset_elevation(payload.get('asset'), 'su', root_password)
+                elif payload.get('method') == 'sudo-su':
+                    service.update_asset_elevation(payload.get('asset'), 'sudo-su')
                 service.start('jumpserver_asset', asset_id=payload.get('asset'))
                 return self.json(200, service.status())
             elif self.path=='/api/settings/devops-app':

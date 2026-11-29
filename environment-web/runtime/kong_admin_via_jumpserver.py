@@ -33,7 +33,7 @@ def allowed_path(path):
         return False
     parsed = urlsplit(path)
     return not (parsed.netloc or parsed.scheme or parsed.fragment) and bool(re.fullmatch(
-        r'/routes|/services/[A-Za-z0-9-]+|/upstreams/[A-Za-z0-9._-]+/targets', parsed.path))
+        r'/routes|/services|/upstreams|/services/[A-Za-z0-9-]+|/upstreams/[A-Za-z0-9._-]+/targets', parsed.path))
 
 
 def asset_for_gateway(data, address, version):

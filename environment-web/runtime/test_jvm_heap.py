@@ -43,13 +43,19 @@ class ParseTest(unittest.TestCase):
                        'after': {'heapUsedBytes': int(157.7 * mib)}},
         }}
         recommendation = j.heap_sizing_recommendation(report)
-        self.assertEqual((recommendation['xmsBytes'], recommendation['xmxBytes']), (1024 * mib, 2048 * mib))
+        self.assertEqual((recommendation['xmsBytes'], recommendation['xmxBytes']), (1024 * mib, 1024 * mib))
         self.assertEqual(recommendation['taskId'], 'stored')
+        self.assertEqual(recommendation['ruleVersion'], 2)
         report['runtime']['flags'] = {'InitialHeapSize': 256 * mib, 'MaxHeapSize': 2048 * mib}
         report['runtime']['dumpGc']['before']['heapUsedBytes'] = 300 * mib
         report['runtime']['dumpGc']['after']['heapUsedBytes'] = 100 * mib
         recommendation = j.heap_sizing_recommendation(report)
-        self.assertEqual((recommendation['xmsBytes'], recommendation['xmxBytes']), (256 * mib, 768 * mib))
+        self.assertEqual((recommendation['xmsBytes'], recommendation['xmxBytes']), (256 * mib, 512 * mib))
+        report['runtime']['dumpGc']['before']['heapUsedBytes'] = 1800 * mib
+        self.assertEqual(j.heap_sizing_recommendation(report)['xmxBytes'], 512 * mib)
+        report['runtime']['dumpGc']['after']['heapUsedBytes'] = 800 * mib
+        self.assertEqual((j.heap_sizing_recommendation(report)['xmsBytes'], j.heap_sizing_recommendation(report)['xmxBytes']),
+                         (256 * mib, 2048 * mib))
         report['runtime']['dumpGc']['status'] = 'no_full_gc'
         self.assertIsNone(j.heap_sizing_recommendation(report))
 

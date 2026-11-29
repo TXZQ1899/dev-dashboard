@@ -1,0 +1,11 @@
+type Row = Record<string, string>;
+export function domainGroups(rows: Row[]): { domain: string; rows: Row[] }[];
+export function validApi(row: Row): boolean;
+export function endpointIps(value?: string): string[];
+export function groupStats(rows: Row[], kind: 'frontend' | 'backend'): { uris: number; servers: number; nginx: number; kong: number };
+export type DeploymentEnvironment = { ip: string; port: number; appId: string; environment: 'TEST' | 'SIMULATION' | 'PRODUCT' };
+export function applicationGroups(rows: Row[]): { key: string; id: string; name: string; endpoint: string; rows: Row[] }[];
+export function environmentForRow(row: Row, deployments: DeploymentEnvironment[]): DeploymentEnvironment['environment'][];
+export function sortApplicationDetails(rows: Row[], deployments: DeploymentEnvironment[]): Row[];
+export type ProcessObservation = { ip: string; port: number; category: 'JAVA' | 'NON_JAVA'; kinds: string[]; observedAt: string };
+export function classifyApplicationLists(backend: Row[], frontend: Row[], observations: ProcessObservation[]): { backend: Row[]; frontend: Row[]; moved: number };

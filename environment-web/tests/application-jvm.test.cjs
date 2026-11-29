@@ -46,11 +46,13 @@ test('shows stored Xms and Xmx as text and the full command line', () => {
   assert.doesNotMatch(html, /<input/);
   assert.match(html, /734\.3 MiB/);
   assert.match(html, /157\.7 MiB/);
+  assert.match(html, /3 × 回收后堆已用/);
+  assert.match(html, /转储前用量.*仅供参考/);
 });
 
 test('retains and identifies the last saved recommendation after a newer failed job', () => {
   const html = renderAssessment({ jobId: 'analysis-2', reportStatus: 'failed' });
-  assert.match(html, /上次有效评估/);
+  assert.match(html, /上次有效采样完成于/);
   assert.match(html, /-Xms1G -Xmx2G/);
 });
 

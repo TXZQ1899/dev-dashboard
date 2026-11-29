@@ -39,6 +39,23 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn('dmsIps', rows[1])
         self.assertNotIn('dmsIps', rows[2])
 
+    def test_runtime_snapshots_are_pinned_to_ready_versions(self):
+        current = s.read(self.data/'current.json')['id']
+        original = self.service.runtime_snapshot(current, 'snapshot.json')
+        other = self.data/'versions'/'other'
+        s.write(other/'version.json', {'id':'other', 'status':'collecting'})
+        s.write(other/'snapshot.json', {'apps':[{'id':'new'}]})
+        with self.assertRaises(ValueError):
+            self.service.runtime_snapshot('other', 'snapshot.json')
+        s.write(other/'version.json', {'id':'other', 'status':'ready'})
+        s.write(self.data/'current.json', {'id':'other'})
+        self.assertEqual(self.service.runtime_snapshot(current, 'snapshot.json'), original)
+        self.assertEqual(self.service.runtime_snapshot('other', 'snapshot.json')['apps'][0]['id'], 'new')
+        self.assertEqual(self.service.runtime_snapshot(current, 'dms-snapshot.json'), s.EMPTY_DMS)
+        for identifier, name in [('../other', 'snapshot.json'), (current, '../secrets/cookies.json'), (current, 'version.json')]:
+            with self.assertRaises(ValueError):
+                self.service.runtime_snapshot(identifier, name)
+
     def test_folidev_password_preserved_private_and_not_trimmed(self):
         password = ' 密码 with spaces '
         self.service.save_settings({'folidevPassword':password})
@@ -85,6 +102,7 @@ class SettingsTests(unittest.TestCase):
         s.write(self.data/'versions'/'old'/'jumpserver-snapshot.json', {'assets': [
             {'id': 'server', 'inspection': {'processes': [selected]}},
         ]})
+        report['heapSizing'] = {'ruleVersion': 1, 'xmsBytes': 2048 * mib, 'xmxBytes': 3072 * mib}
         save(archived, 'server', None, report)
         save(previous_pid_owner, 'server', '2026-11-19T10:00:00+08:00', report)
         save(recent_failure, 'server', start, {'status': 'failed'})
@@ -96,8 +114,10 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(state['job']['id'], recent_failure)
             self.assertEqual(state['recommendation']['taskId'], archived)
             self.assertEqual(state['recommendation']['xmsBytes'], 1024 * mib)
-            self.assertEqual(state['recommendation']['xmxBytes'], 2048 * mib)
-            self.assertEqual(s.read(self.data/'jvm'/archived/'report.json')['heapSizing'], state['recommendation'])
+            self.assertEqual(state['recommendation']['xmxBytes'], 1024 * mib)
+            self.assertEqual(state['recommendation']['ruleVersion'], 2)
+            self.assertEqual(s.read(self.data/'jvm'/archived/'report.json')['heapSizing'], report['heapSizing'])
+            self.assertEqual(service.jvm_analysis_state(archived)['recommendation'], state['recommendation'])
         with patch.object(self.service, 'application_process_target', return_value=(
                 'current', None, None, None, {**selected, 'startedAt': '2026-11-25T23:00:00+08:00'})):
             self.assertIsNone(self.service.jvm_process_history('server', 1423)['recommendation'])
@@ -734,8 +754,9 @@ class SettingsTests(unittest.TestCase):
         def generate(command, **kwargs):
             self.assertEqual(Path(command[2]), self.data/'versions'/version)
             self.assertEqual(Path(command[6]), self.data/'nginx-exports'/version)
-            for name in s.NGINX_EXPORT_FILES:
-                (Path(command[4])/name).write_bytes(b'example')
+            from runtime.test_nginx_export_selection import workbook
+            (Path(command[4])/'nginx-routes-full.csv').write_bytes(b'example')
+            workbook(Path(command[4])/'nginx-applications.xlsx')
             return s.subprocess.CompletedProcess(command,0,stdout='{"routeRows":1}')
 
         with patch.object(s.subprocess,'run',side_effect=generate):
@@ -743,7 +764,7 @@ class SettingsTests(unittest.TestCase):
         first=self.service.nginx_export_status()['result']
         self.assertEqual(first['sourceVersion'], version)
         for filename in s.NGINX_EXPORT_FILES:
-            self.assertEqual(self.service.nginx_export_file(version,first['id'],filename).read_bytes(), b'example')
+            self.assertTrue(self.service.nginx_export_file(version,first['id'],filename).is_file())
         with self.assertRaises(ValueError):
             self.service.nginx_export_file(version,first['id'],'../current.json')
         with patch.object(s.threading, 'Thread') as thread:
@@ -986,7 +1007,7 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'资产'):
             self.service.start('jumpserver_asset', asset_id=None)
 
-    def test_update_asset_root_password_updates_only_that_ip_entry(self):
+    def test_update_asset_elevation_updates_only_that_ip_entry(self):
         identifier=self.service.status()['current']['id']
         folder=self.data/'versions'/identifier
         snapshot=s.read(folder/'jumpserver-snapshot.json')
@@ -994,19 +1015,32 @@ class SettingsTests(unittest.TestCase):
         s.write(folder/'jumpserver-snapshot.json',snapshot)
         s.write(self.data/'secrets/ip-password-map.json',
                 {'10.58.9.5':{'status':'password_error'},'10.58.9.6':{'status':'password_error'}})
-        self.service.update_asset_root_password('00000000-0000-0000-0000-000000000002','new-root-pass')
+        self.service.update_asset_elevation('00000000-0000-0000-0000-000000000002','su','new-root-pass')
         ip_map=s.read(self.data/'secrets/ip-password-map.json')
         self.assertEqual(ip_map['10.58.9.5'],{'method':'su','password':'new-root-pass','status':'normal',
                                               'updatedAt':ip_map['10.58.9.5']['updatedAt']})
         self.assertEqual(ip_map['10.58.9.6'],{'status':'password_error'})
         self.assertEqual((self.data/'secrets/ip-password-map.json').stat().st_mode & 0o777, 0o600)
         with self.assertRaisesRegex(ValueError,'资产'):
-            self.service.update_asset_root_password('00000000-0000-0000-0000-000000000003','pw')
+            self.service.update_asset_elevation('00000000-0000-0000-0000-000000000003','su','pw')
         with self.assertRaisesRegex(ValueError,'资产 ID'):
-            self.service.update_asset_root_password('server2','pw')
+            self.service.update_asset_elevation('server2','su','pw')
         for bad in ('', None, 'bad\npassword', 123):
-            with self.assertRaises(ValueError): self.service.update_asset_root_password('00000000-0000-0000-0000-000000000002',bad)
+            with self.assertRaises(ValueError): self.service.update_asset_elevation('00000000-0000-0000-0000-000000000002','su',bad)
         self.assertEqual(s.read(self.data/'secrets/ip-password-map.json')['10.58.9.5']['password'],'new-root-pass')
+
+    def test_update_asset_elevation_records_sudo_su_without_password(self):
+        identifier=self.service.status()['current']['id']
+        folder=self.data/'versions'/identifier
+        snapshot=s.read(folder/'jumpserver-snapshot.json')
+        snapshot['assets'].append({'id':'00000000-0000-0000-0000-000000000002','ip':'10.58.9.5'})
+        s.write(folder/'jumpserver-snapshot.json',snapshot)
+        s.write(self.data/'secrets/ip-password-map.json',{'10.58.9.5':{'status':'password_error'}})
+        self.service.update_asset_elevation('00000000-0000-0000-0000-000000000002','sudo-su')
+        entry=s.read(self.data/'secrets/ip-password-map.json')['10.58.9.5']
+        self.assertEqual(entry,{'method':'sudo-su','password':None,'status':'normal','updatedAt':entry['updatedAt']})
+        with self.assertRaisesRegex(ValueError,'提权方式'):
+            self.service.update_asset_elevation('00000000-0000-0000-0000-000000000002','sudo-i')
 
     def _seed_ip_login_asset(self, ip='10.58.1.74', hostname='host-74', asset_id='00000000-0000-0000-0000-000000000074', inspection=None):
         identifier=self.service.status()['current']['id']

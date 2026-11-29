@@ -56,11 +56,19 @@ def heap_sizing_recommendation(report):
     def round_up(value):
         return (value + step - 1) // step * step
 
-    next_xmx = min(xmx, round_up(max(2 * before, 3 * after)))
-    next_xms = min(xms, next_xmx, round_up(max(before, 2 * after)))
-    return {'ruleVersion': 1, 'taskId': report.get('taskId'), 'finishedAt': report.get('finishedAt'),
+    next_xmx = min(xmx, round_up(3 * after))
+    next_xms = min(xms, next_xmx, round_up(2 * after))
+    return {'ruleVersion': 2, 'taskId': report.get('taskId'), 'finishedAt': report.get('finishedAt'),
             'xmsBytes': next_xms, 'xmxBytes': next_xmx, 'currentXmsBytes': xms, 'currentXmxBytes': xmx,
             'beforeBytes': before, 'afterBytes': after, 'stepBytes': step}
+
+
+def displayed_heap_sizing(report, task_id):
+    """Use the current rule for older evidence without altering the saved report."""
+    saved = (report or {}).get('heapSizing')
+    if saved and saved.get('ruleVersion') == 2:
+        return saved
+    return heap_sizing_recommendation({**(report or {}), 'taskId': task_id})
 
 
 def archive_application(process, asset, apps):

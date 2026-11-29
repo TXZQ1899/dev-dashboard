@@ -91,6 +91,7 @@ p {
   gap: 12px;
   align-items: center;
   padding: 0 6px;
+  flex: 0 0 auto;
   font-size: 16px;
   line-height: 1.25;
   font-weight: 700;
@@ -116,10 +117,25 @@ p {
   color: #99a49f;
   letter-spacing: 2px;
   margin: 48px 16px 15px;
+  flex: 0 0 auto;
 }
 nav {
   display: grid;
   gap: 7px;
+  flex: 1 1 auto;
+  min-height: 0;
+  align-content: start;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #d5e0db transparent;
+}
+nav::-webkit-scrollbar {
+  width: 4px;
+}
+nav::-webkit-scrollbar-thumb {
+  background: #d5e0db;
+  border-radius: 2px;
 }
 nav a {
   display: flex;
@@ -138,13 +154,32 @@ nav a:hover {
   background: #f0f5f2;
 }
 .side-bottom {
-  margin-top: auto;
+  margin-top: 14px;
+  flex: 0 0 auto;
   border-top: 1px solid var(--border);
   padding: 23px 6px 0;
   display: flex;
   gap: 11px;
   align-items: center;
   font-size: 12px;
+}
+.nav-toggle {
+  margin-top: auto;
+  flex: 0 0 auto;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 10px 16px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #7c8983;
+  font-family: inherit;
+}
+.nav-toggle:hover {
+  background: #f0f5f2;
+  color: #236c54;
 }
 .side-bottom small {
   display: block;
@@ -1571,6 +1606,34 @@ h2 {
   background: #fbfdfc;
   box-shadow: inset 0 2px 6px rgba(36, 134, 106, 0.08);
 }
+/* 进程详情表的横向滚动条贴在详情表下方，不再随整张服务器列表滚到底部才出现。 */
+.process-table-scroll {
+  container-type: inline-size;
+}
+.process-detail-scroll {
+  /* 减去 .ip-detail-box 左右各 20px 内边距，避免详情表把外层服务器列表撑出横向滚动条。 */
+  width: calc(100cqw - 40px);
+}
+/* 进程详情表：收紧列间距；JVM 配置每个参数一行；进程名列随内容自适应。 */
+.process-detail-table th,
+.process-detail-table td {
+  padding: 10px 6px;
+}
+.process-detail-table th:nth-child(2),
+.process-detail-table td:nth-child(2) {
+  min-width: 140px;
+  max-width: 240px;
+}
+.process-detail-table th:nth-child(5),
+.process-detail-table td:nth-child(5) {
+  width: 110px;
+  min-width: 110px;
+  max-width: 150px;
+}
+.process-detail-table td:nth-child(5) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .jumpserver-page {
   padding: 32px;
 }
@@ -1980,3 +2043,100 @@ h2 {
 .config-exclusion-action:hover { background: #edf6f0; }
 .config-exclusion-action:disabled { opacity: .5; cursor: not-allowed; }
 .config-exclusion-action:focus-visible { outline: 2px solid #246747; outline-offset: 2px; }
+
+.api-monitoring-list label { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+.api-monitoring-list input { border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; min-width: 240px; }
+.api-monitoring-scroll { overflow-x: auto; }
+.api-monitoring-scroll table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.api-monitoring-scroll th, .api-monitoring-scroll td { padding: 10px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); min-width: 120px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.api-monitoring-scroll th { white-space: nowrap; }
+.api-monitoring-tabs, .api-monitoring-categories { display: flex; flex-wrap: wrap; gap: 6px; }
+.api-monitoring-tabs { margin: 18px 0 0; border-bottom: 1px solid var(--border); }
+.api-monitoring-tabs button, .api-monitoring-categories button { cursor: pointer; border: 0; background: transparent; padding: 10px 16px; color: #667085; }
+.api-monitoring-tabs button.active { color: #175cd3; font-weight: 600; border-bottom: 2px solid #175cd3; }
+.api-monitoring-categories { margin-bottom: 16px; }
+.api-monitoring-categories button { border-radius: 6px; background: #f2f4f7; }
+.api-monitoring-categories button.active { color: #175cd3; background: #e8f0fe; font-weight: 600; }
+.api-monitoring-domain { cursor: pointer; border: 0; background: transparent; color: #175cd3; text-align: left; font-weight: 600; }
+.api-monitoring-scroll td.api-monitoring-detail { padding: 10px 16px 18px; background: #f8fafc; }
+.api-monitoring-hint { color: #667085; font-size: 13px; }
+.api-environment { display: inline-block; margin-left: 6px; padding: 2px 6px; border-radius: 4px; background: #eef2f6; color: #475467; font-size: 12px; white-space: nowrap; }
+
+/* Kong log inventories */
+.kong-files-table-wrap { overflow-x: auto; margin: 12px 0; border: 1px solid #e2e8e5; border-radius: 10px; background: #fff; }
+.kong-files-table { width: 100%; min-width: 700px; border-collapse: collapse; font-size: 13px; text-align: left; }
+.kong-files-table th { padding: 11px 14px; background: #f5f8f6; color: #52645d; font-weight: 600; white-space: nowrap; }
+.kong-files-table td { padding: 12px 14px; border-top: 1px solid #edf1ef; color: #34483f; vertical-align: middle; }
+.kong-files-table tbody tr:hover { background: #f8fbf9; }
+.kong-files-table input[type="checkbox"] { accent-color: #16805e; }
+.kong-file-name { font-weight: 600; overflow-wrap: anywhere; }
+.kong-file-source { display: block; max-width: 260px; margin-top: 4px; color: #75857e; font-size: 12px; overflow-wrap: anywhere; }
+.kong-file-kind, .kong-file-status { display: inline-block; padding: 3px 8px; border-radius: 999px; background: #f0f3f2; color: #596b63; font-size: 12px; white-space: nowrap; }
+.kong-file-status.is-available { background: #e8f6ee; color: #24734d; }
+.kong-file-size { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+/* Sidebar collapse: icon-only navigation */
+.shell.is-nav-collapsed .sidebar {
+  width: 76px;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+.shell.is-nav-collapsed .brand {
+  padding: 0;
+  justify-content: center;
+}
+.shell.is-nav-collapsed .brand > span:last-child,
+.shell.is-nav-collapsed .nav-label,
+.shell.is-nav-collapsed .side-bottom > div {
+  display: none;
+}
+.shell.is-nav-collapsed nav a {
+  font-size: 0;
+  gap: 0;
+  justify-content: center;
+  padding: 13px;
+}
+.shell.is-nav-collapsed .nav-toggle {
+  justify-content: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+.shell.is-nav-collapsed .side-bottom {
+  justify-content: center;
+}
+.shell.is-nav-collapsed .workspace {
+  margin-left: 76px;
+  width: calc(100% - 76px);
+}
+
+/* Short viewports: keep the nav toggle reachable without clipping */
+@media (max-height: 900px) {
+  .sidebar {
+    padding-top: 20px;
+    padding-bottom: 14px;
+  }
+  .nav-label {
+    margin: 20px 16px 10px;
+  }
+  nav {
+    gap: 5px;
+  }
+  nav a {
+    padding: 11px 16px;
+  }
+  .nav-toggle {
+    margin-top: 12px;
+  }
+  .side-bottom {
+    padding-top: 16px;
+  }
+  .side-bottom small {
+    margin-top: 4px;
+  }
+}
+
+.environment-check-history { margin-top: 24px; padding-top: 16px; border-top: 1px solid #e2e8e5; }
+.environment-check-history-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.environment-check-history th, .environment-check-history td { padding: 10px 12px; vertical-align: top; }
+.environment-check-history td:last-child { white-space: nowrap; }
+.environment-check-history button { color: #197a5c; }

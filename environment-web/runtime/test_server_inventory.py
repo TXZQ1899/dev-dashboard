@@ -374,6 +374,20 @@ server { server_name kong.test; location / { proxy_pass http://kong; } }
                 self.assertEqual(len(sent),1)
                 self.assertIn('sudo -n su;',sent[0])
 
+    def test_sudo_su_answers_one_password_prompt_when_password_supplied(self):
+        terminal=object.__new__(inv.Terminal)
+        sent=[]; terminal.send=sent.append
+        responses=iter([(0,'1000'),(0,'0')])
+        terminal.run=lambda *a,**k:next(responses)
+        chunks=iter(['SUDOabc_BEGIN\n', 'SUDOabc_PASSWORD', 'root@host:~# '])
+        terminal.recv=lambda:next(chunks)
+        with patch.object(inv.uuid,'uuid4') as uid, patch.object(inv.time,'sleep'):
+            uid.return_value.hex='abc'
+            status,_=terminal.elevate_sudo_su('folidev-pw')
+        self.assertEqual(status,'password')
+        self.assertIn('sudo -p SUDOabc_PASSWORD su;',sent[0])
+        self.assertEqual(sent.count('folidev-pw\r'),1)
+
     def test_sudo_su_recovers_a_previous_failure_marker(self):
         class T:
             def elevate_sudo_su(self): return 'passwordless', ''
@@ -384,6 +398,30 @@ server { server_name kong.test; location / { proxy_pass http://kong; } }
                          ('passwordless', '', 'sudo-su', None, True))
         entry['10.0.0.1']={'status':'normal','method':'sudo-su','password':None}
         self.assertFalse(inv.resolve_elevation(T(),'10.0.0.1','pw','root1','root2',entry)[4])
+
+    def test_mapped_sudo_su_retries_with_folidev_password(self):
+        class T:
+            def __init__(self): self.calls=[]
+            def elevate_sudo_su(self, password=None):
+                self.calls.append(password)
+                return ('password' if password else 'password_required'), ''
+            def elevate(self, password=None): raise AssertionError('unexpected sudo -i attempt')
+            def elevate_su(self, password): raise AssertionError('unexpected su attempt')
+        terminal=T(); entry={'10.0.0.1':{'status':'normal','method':'sudo-su','password':None}}
+        self.assertEqual(inv.resolve_elevation(terminal,'10.0.0.1','folidev-pw','root1','root2',entry),
+                         ('password','','sudo-su',None,False))
+        self.assertEqual(terminal.calls,[None,'folidev-pw'])
+
+    def test_failure_marker_skips_sudo_su_password_retry(self):
+        class T:
+            def __init__(self): self.calls=[]
+            def elevate_sudo_su(self, password=None):
+                self.calls.append(password); return 'password_required','需要密码'
+        terminal=T()
+        self.assertEqual(inv.resolve_elevation(terminal,'10.0.0.1','folidev-pw','','',
+                         {'10.0.0.1':{'status':'password_error'}}),
+                         ('password_error','免密提权失败；映射表已有失败标记，跳过密码尝试，仅使用当前登录账号',None,None,False))
+        self.assertEqual(terminal.calls,[None])
 
     def test_wrong_sudo_password_falls_back_to_user_configs(self):
         main_conf = b'http { include /etc/nginx/conf.d/*.conf; }'

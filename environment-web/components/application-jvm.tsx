@@ -109,16 +109,16 @@ function HeapSizing({ runtime, recommendation, jobId }: { runtime?: Report['runt
       <div><span>拟调整 Xmx（MiB）</span><strong>{recommendation.xmxBytes / MiB}</strong></div>
     </div>}
     {recommendation && <>
-      <p className="check-note">{recommendation.taskId === jobId ? '建议生成于' : '上次有效评估'} {formatBeijingTime(recommendation.finishedAt, '—')}。</p>
+      <p className="check-note">{recommendation.taskId === jobId ? '采样完成于' : '上次有效采样完成于'} {formatBeijingTime(recommendation.finishedAt, '—')}。</p>
       <details>
         <summary>建议值怎么算</summary>
-        <p className="check-note">使用整个堆的转储前用量 {size(recommendation.beforeBytes)} 和 Full GC 后用量 {size(recommendation.afterBytes)}。按 {size(recommendation.stepBytes)} 的档位向上取整。</p>
-        <p><code>Xms 候选 = 向上取整(max(回收前堆已用, 2 × 回收后堆已用))</code></p>
-        <p><code>Xmx 候选 = 向上取整(max(2 × 回收前堆已用, 3 × 回收后堆已用))</code></p>
+        <p className="check-note">使用整个堆的 Full GC 后用量 {size(recommendation.afterBytes)} 计算，转储前用量 {size(recommendation.beforeBytes)} 仅供参考。按 {size(recommendation.stepBytes)} 的档位向上取整。</p>
+        <p><code>Xms 候选 = 向上取整(2 × 回收后堆已用)</code></p>
+        <p><code>Xmx 候选 = 向上取整(3 × 回收后堆已用)</code></p>
         <p className="check-note">算出的值高于当前配置时保留当前值，Xms 同时受拟调整 Xmx 限制。倍率是给这次采样预留的余量，业务峰值需要灰度验证。</p>
       </details>
     </>}
-    <p className="check-note">单次采样无法覆盖业务高峰。灰度时请对比 RSS、GC 停顿、接口延迟和定时任务。</p>
+    <p className="check-note">单次采样无法覆盖业务高峰，倍率不保证容量充足。灰度时请对比 RSS、GC 频率与停顿、接口延迟、消息积压和定时任务。</p>
   </section>;
 }
 
