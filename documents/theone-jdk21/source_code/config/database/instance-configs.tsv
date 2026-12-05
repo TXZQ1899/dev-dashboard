@@ -1,0 +1,7 @@
+id	app_id	app_type	jdk_version	version_control_type	version_control_url	version_control_name	root_pom	ips	vm_id
+18421	1433	app	JDK18	git	https://codeup.aliyun.com/61a9cf2465322dff5b9e01f2/fosun-fyh/backend-common/app-server.git	release-test	pom.xml	10.58.9.61	2900,
+18472	1532	war8	JDK18	git	https://codeup.aliyun.com/61a9cf2465322dff5b9e01f2/fosun-fyh/backend-order/hotels/phoenix.git	test	phoenix-order/pom.xml	10.58.9.217	3254,
+18473	1508	app	JDK21	git	https://codeup.aliyun.com/61a9cf2465322dff5b9e01f2/fosun-fyh/backend-order/hotels/phoenix.git	release-test-jdk21	phoenix-product/pom.xml	10.58.140.55	2969,
+18555	1916	app	JDK21	git	https://codeup.aliyun.com/61a9cf2465322dff5b9e01f2/fosun-fyh/backend-common/app-server.git	release-test	pom.xml	10.58.9.227	
+18556	1433	app	JDK21	git	https://codeup.aliyun.com/61a9cf2465322dff5b9e01f2/fosun-fyh/backend-common/app-server.git	release-test	pom.xml	10.58.9.227	
+18557	1532	app	JDK21	git	https://codeup.aliyun.com/61a9cf2465322dff5b9e01f2/fosun-fyh/backend-order/hotels/phoenix.git	release-test-jdk21	pom.xml		

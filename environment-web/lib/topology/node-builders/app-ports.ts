@@ -55,7 +55,13 @@ export function buildAppPortNodes(graph: GraphCollector, input: SnapshotInput): 
   }
 
   const created: AppPortEndpoint[] = [];
-  for (const asset of asArray(root.assets)) {
+  const assets = asArray(root.assets);
+  const assetCounts = new Map<string, number>();
+  for (const asset of assets) {
+    const ip = normalizeIp(text(asset.ip));
+    if (ip) assetCounts.set(ip, (assetCounts.get(ip) ?? 0) + 1);
+  }
+  for (const asset of assets) {
     const inspection = asRecord(asset.inspection);
     const appPorts = asArray(inspection.appPorts);
     if (!appPorts.length) continue;
@@ -78,7 +84,31 @@ export function buildAppPortNodes(graph: GraphCollector, input: SnapshotInput): 
         detail: `Runtime ${kind} ${app} listening on ${ip}:${port}`,
         observedAt: checkedAt,
       };
+      // A Tomcat business name is accepted only when a single directly owned
+      // listener PID has agreeing explicit agent and Catalina instance names.
+      const samePort = appPorts.filter(item => normalizePort(item.port) === port);
+      const pid = pids.length === 1 && Number.isInteger(pids[0]) && pids[0] > 0 ? pids[0] : null;
+      const matches = asArray(inspection.processes).filter(process => process.pid === pid);
+      const process = matches.length === 1 ? matches[0] : null;
+      const command = text(process?.command);
+      const domain = command.match(/(?:^|\s)-Danchor\.domainName=([A-Za-z0-9._-]+)(?=\s|$)/)?.[1] ?? '';
+      const base = command.match(/(?:^|\s)-Dcatalina\.base=([^\s]+)(?=\s|$)/)?.[1] ?? '';
+      const leaf = base.replace(/\/+$/, '').split('/').pop() ?? '';
+      const instance = leaf.match(/^(?:apache-)?tomcat[_-]([A-Za-z0-9._-]+)$/i)?.[1] ?? '';
+      // Deployments can append a numeric instance ID to the explicit app name.
+      const namedInstance = instance === domain || (instance.startsWith(`${domain}_`) && /^\d+$/.test(instance.slice(domain.length + 1)));
+      const validAddress = addresses.some(address => ['*', '0.0.0.0', '::', '[::]', ip].includes(address));
+      const tomcatApp = inspection.processStatus === 'complete' && assetCounts.get(ip) === 1 && samePort.length === 1 &&
+        kind === 'Tomcat' && process?.kind === 'Tomcat' && pid !== null && validAddress &&
+        asArray<number>(process.ports).includes(Number(port)) && domain && namedInstance ? domain : '';
+      const processEvidence: Evidence[] = tomcatApp ? [{
+        source: 'jumpserver', sourceId: `${assetId}:${pid}:${port}:tomcat-identity`,
+        reference: 'environment-web/lib/jumpserver-snapshot.json inspection.processes and inspection.appPorts',
+        detail: `PID ${pid} directly listens on ${ip}:${port}; Tomcat instance and anchor domain agree on ${tomcatApp} (Catalina instance ${instance})`,
+        observedAt: checkedAt,
+      }] : [];
       const attributes = {
+        ...(tomcatApp ? { runtimeTomcatIdentity: { app: tomcatApp, pid, assetId, port } } : {}),
         runtimeApp: app,
         runtimeKind: kind,
         runtimePids: pids,
@@ -93,7 +123,7 @@ export function buildAppPortNodes(graph: GraphCollector, input: SnapshotInput): 
             id: node.id,
             type: 'ENDPOINT',
             label: node.label,
-            evidence: [evidence],
+            evidence: [evidence, ...processEvidence],
             attributes,
           });
         }
@@ -108,10 +138,10 @@ export function buildAppPortNodes(graph: GraphCollector, input: SnapshotInput): 
         identity: { ip, port, protocol: 'tcp' },
         status: 'active',
         environment: 'GLOBAL',
-        evidence: [evidence],
+        evidence: [evidence, ...processEvidence],
         attributes,
       });
-      created.push({ endpointId: id, ip, evidence: [evidence] });
+      created.push({ endpointId: id, ip, evidence: [evidence, ...processEvidence] });
     }
   }
   return created;

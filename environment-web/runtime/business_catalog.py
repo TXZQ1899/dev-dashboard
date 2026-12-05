@@ -107,11 +107,11 @@ def apply(store, result, version, snapshot_hash, can_apply):
                     'description':f'Codeup 代码组：{org}/{domain}/{system}', 'created_at':now, 'updated_at':now})
                 change('BUSINESS_SYSTEM', item, 'CREATE', {'path':f'{org}/{domain}/{system}', 'domainId':domains[domain]}); counts['createdSystems'] += 1
             for app_id, target in sorted(result['assignments'].items()):
-                rows = store.execute(conn, "SELECT u.id,u.system_id FROM deployment_unit_source s JOIN deployment_unit u ON u.id=s.unit_id WHERE s.source_instance_key=%s AND s.object_kind='DEVOPS_APPLICATION' AND s.native_key_hash=%s FOR UPDATE", (store.source_key, db.digest({'appId':app_id})))
+                rows = store.execute(conn, "SELECT u.id,u.system_id,m.unit_id AS manual_unit_id FROM deployment_unit_source s JOIN deployment_unit u ON u.id=s.unit_id LEFT JOIN catalog_unit_manual m ON m.unit_id=u.id WHERE s.source_instance_key=%s AND s.object_kind='DEVOPS_APPLICATION' AND s.native_key_hash=%s FOR UPDATE", (store.source_key, db.digest({'appId':app_id})))
                 if not rows: counts['missingUnits'] += 1; continue
                 if len(rows) != 1: raise db.CatalogError('应用与部署单元绑定不唯一')
                 row = rows[0]; system_id = systems[(target['domain'], target['system'])]
-                if row['system_id']:
+                if row['system_id'] or row.get('manual_unit_id'):
                     counts['alreadyAssigned'] += 1; continue
                 store.execute(conn, 'UPDATE deployment_unit SET system_id=%s,revision=revision+1,updated_at=%s WHERE id=%s AND system_id IS NULL', (system_id, now, row['id']))
                 change('UNIT', row['id'], 'ASSIGN_SYSTEM', {'appId':app_id, 'systemId':system_id, 'repositoryPaths':target['paths']})

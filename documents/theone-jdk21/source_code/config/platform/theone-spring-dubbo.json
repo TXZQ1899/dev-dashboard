@@ -1,0 +1,33 @@
+{
+  "dubbo.properties": {
+    "dubbo.application.name": "devops-jdk21-lab-theone",
+    "dubbo.protocol.port": "28081"
+  },
+  "resources.properties": {
+    "shiro.uid.cookie.domain": ""
+  },
+  "spring-config-quartz-empty.xml": [
+    {
+      "class": "org.springframework.scheduling.quartz.SchedulerFactoryBean",
+      "id": "scheduler",
+      "property": "autoStartup",
+      "value": "false"
+    }
+  ],
+  "spring-config-quartz.xml": [
+    {
+      "class": "org.springframework.scheduling.quartz.SchedulerFactoryBean",
+      "id": "scheduler",
+      "property": "autoStartup",
+      "value": "false"
+    }
+  ],
+  "spring-config-shiro.xml": [
+    {
+      "class": "org.apache.shiro.web.session.mgt.OnlineWebSessionManager",
+      "id": "sessionManager",
+      "property": "sessionValidationSchedulerEnabled",
+      "value": "false"
+    }
+  ]
+}

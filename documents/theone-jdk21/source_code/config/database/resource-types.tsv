@@ -1,0 +1,5 @@
+id	resource_type_code	resource_type_name	is_valid
+166	spring-boot-jdk21-test	Spring Boot JDK 21 TEST preview	Y
+167	spring-boot-jdk21-test-phoenix-order	Spring Boot JDK21 TEST phoenix-order	Y
+168	spring-boot-jdk21-test-order-restart	Phoenix Order JDK21 TEST restart	Y
+169	jdk21-managed-jar-test	JDK 21 JAR TEST deployment	Y

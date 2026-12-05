@@ -34,6 +34,8 @@ import {
   type ResolverContext,
 } from '../resolver.ts';
 import { resolveEndpointNodes } from '../endpoint.ts';
+import { directHostnameBackend, httpProxyTarget, type NginxBackend } from '../../nginx-proxy-target.ts';
+import { privateDnsKey, type PrivateDnsAnswer } from '../private-dns.ts';
 
 const MAX_STEP_EVIDENCE = 10;
 const CONFIDENCE_RANK: Record<Confidence, number> = { EXACT: 3, INFERRED: 2, AMBIGUOUS: 1, UNKNOWN: 0 };
@@ -413,6 +415,12 @@ function parseUpstreamTarget(upstream: TopologyNode): UpstreamTarget {
 export class NginxResolver implements PathResolver {
   readonly name = RESERVED_RESOLVER_NAMES.NGINX;
 
+  constructor(privateDns: ReadonlyMap<string, PrivateDnsAnswer> = new Map()) {
+    this.privateDns = privateDns;
+  }
+
+  private readonly privateDns: ReadonlyMap<string, PrivateDnsAnswer>;
+
   canResolve(context: ResolverContext): boolean {
     const node = context.current;
     if (!node) return false;
@@ -435,7 +443,8 @@ export class NginxResolver implements PathResolver {
     if (!node) return { rule: 'nginx:none', moves: [] };
     switch (node.type) {
       case 'HOST':
-        return this.resolveRoutes(context, node);
+        // A WAF hop has its own inferred arrival port; never reuse an earlier proxy's port.
+        return this.resolveRoutes(context, node, context.trail.at(-1)?.rule === 'waf:origin-host' ? context.query.port : undefined);
       case 'ENDPOINT':
         return this.resolveHost(context, node);
       case 'NGINX_ROUTE':
@@ -551,29 +560,46 @@ export class NginxResolver implements PathResolver {
     };
   }
 
-  private forwardedQuery(context: ResolverContext, upstream: TopologyNode) {
-    const step = [...context.trail].reverse().find(item => item.rule === 'nginx:upstream' && item.outputNodeIds.includes(upstream.id));
-    const route = step && context.index.nodeById.get(step.inputNodeIds[0]);
-    if (!route || text(route.identity.directive) !== 'proxy_pass') return null;
-    const raw = text(route.identity.target);
-    if (!/^https?:\/\//i.test(raw) || raw.includes('$')) return null;
-    let target: URL;
-    try { target = new URL(raw); } catch { return null; }
-    if (target.search || target.hash) return null;
-    const scheme: 'http' | 'https' = target.protocol === 'https:' ? 'https' : 'http';
+  private producingRoute(context: ResolverContext, upstream: TopologyNode): TopologyNode | undefined {
+    const step = context.trail.at(-1);
+    if (step?.rule !== 'nginx:upstream' || !step.outputNodeIds.includes(upstream.id)) return undefined;
+    const route = context.index.nodeById.get(step.inputNodeIds[0]);
+    return route?.type === 'NGINX_ROUTE' ? route : undefined;
+  }
+
+  private forwardedQuery(context: ResolverContext, route: TopologyNode | undefined) {
+    const target = httpProxyTarget(route);
+    if (!target || !route) return null;
     let path = context.query.path;
-    if (/^https?:\/\/[^/]+\//i.test(raw)) {
-      const location = text(route.identity.uri).replace(/^\^~\s+/, '');
+    if (target.uri !== null) {
+      const location = text(route.identity.uri).replace(/^(?:\^~|=)\s+/, '');
       if (!location.startsWith('/') || !path.startsWith(location)) return null;
-      path = target.pathname + path.slice(location.length);
+      path = target.uri + path.slice(location.length);
     }
-    return { ...context.query, scheme, port: Number(target.port || (scheme === 'https' ? 443 : 80)), path };
+    return { ...context.query, scheme: target.scheme, port: Number(target.port), path };
+  }
+
+  private backendDomains(context: ResolverContext, route: TopologyNode | undefined, host: string): TopologyNode[] {
+    const key = privateDnsKey(text(route?.identity.assetId), host);
+    const answer = this.privateDns.get(key);
+    if (answer) {
+      return [{
+        id: `nginx-private-dns:${key}`, type: 'DOMAIN', label: host, identity: { name: host },
+        status: 'active', environment: 'GLOBAL', attributes: { privateDns: answer.ip }, evidence: answer.evidence,
+      }];
+    }
+    return context.index.lookup.domain.get(host) ?? [];
   }
 
   // Step 5b: UPSTREAM → backend ENDPOINTs (FORWARDS_TO edges, then proxy target parsing).
   private resolveBackends(context: ResolverContext, upstream: TopologyNode): ResolutionResult {
     const warnings: string[] = [];
-    const evidence: Evidence[] = [...upstream.evidence];
+    const route = this.producingRoute(context, upstream);
+    const forwarded = this.forwardedQuery(context, route);
+    const scoped = route?.attributes.recordedBackends;
+    const recorded = asArray<NginxBackend>(scoped ?? upstream.attributes.recordedBackends);
+    const direct = directHostnameBackend(route, upstream.attributes.recordedBackends);
+    const evidence: Evidence[] = [...(route?.evidence ?? upstream.evidence)];
     const moves: ResolutionMove[] = [];
     let weakest: Confidence = 'EXACT';
     for (const step of context.index.adjacency.get(upstream.id) ?? []) {
@@ -582,13 +608,15 @@ export class NginxResolver implements PathResolver {
       if (!context.edgeAllowed(step.edge)) continue;
       const endpoint = context.index.nodeById.get(step.neighborId);
       if (endpoint?.type !== 'ENDPOINT') continue;
+      if (scoped !== undefined && !recorded.some(backend => backend.resolution === 'ip' &&
+          normalizeIp(backend.host) === normalizeIp(endpoint.identity.ip) && backend.port === text(endpoint.identity.port) &&
+          (!forwarded || endpoint.identity.protocol === forwarded.scheme))) continue;
       moves.push({ node: endpoint });
       evidence.push(...step.edge.evidence);
       if (CONFIDENCE_RANK[step.edge.confidence] < CONFIDENCE_RANK[weakest]) weakest = step.edge.confidence;
     }
     if (moves.length > 0) {
       // Multiple backends are legitimate load-balanced candidates, not ambiguous.
-      const forwarded = this.forwardedQuery(context, upstream);
       if (forwarded && forwarded.path !== context.query.path) {
         warnings.push('Forwarded URI is inferred from proxy_pass; uncollected rewrite directives may change it.');
         if (weakest === 'EXACT') weakest = 'INFERRED';
@@ -601,7 +629,38 @@ export class NginxResolver implements PathResolver {
         warnings,
       };
     }
-    return this.resolveTargetBackend(context, upstream, evidence, warnings);
+    if (recorded.length && recorded.every(b => b.resolution === 'hostname')) {
+      const unique = new Map(recorded.map(b => [`${normalizeDomain(b.host)}:${b.port}`, b]));
+      const hostPorts = new Map<string, Set<string>>();
+      for (const backend of unique.values()) {
+        const name = normalizeDomain(backend.host);
+        if (!hostPorts.has(name)) hostPorts.set(name, new Set());
+        hostPorts.get(name)!.add(backend.port);
+      }
+      const selected = direct ? [direct] : [...unique.values()];
+      const ambiguousHosts = [...hostPorts].filter(([, ports]) => ports.size > 1);
+      if (!direct && ambiguousHosts.length) {
+        return { rule: 'nginx:backend-domain', moves: [], confidence: 'AMBIGUOUS', warnings: [
+          `Nginx upstream hostname ${ambiguousHosts.map(([name]) => name).join(', ')} uses multiple ports; no port was selected.`,
+        ] };
+      }
+      const hostnameMoves: ResolutionMove[] = [];
+      for (const backend of selected) {
+        const port = Number(backend.port);
+        const host = normalizeDomain(backend.host);
+        if (!forwarded || !host || !Number.isInteger(port) || port < 1 || port > 65535)
+          return { rule: 'nginx:backend-domain', moves: [], confidence: 'UNKNOWN', warnings: ['Nginx upstream hostname or port is unresolved.'] };
+        const nodes = this.backendDomains(context, route, host);
+        if (!nodes.length) return { rule: 'nginx:backend-domain', moves: [], confidence: 'UNKNOWN',
+          warnings: [`Nginx upstream backend ${host}:${port} has no collected DNS record; the branch remains unresolved.`] };
+        for (const node of nodes) hostnameMoves.push({ node, query: { ...forwarded, host, port } });
+      }
+      warnings.push('Nginx upstream hostname and port are collected configuration; DNS view, Host header and URI rewrites may differ at runtime.');
+      return { rule: direct ? 'nginx:direct-hostname' : 'nginx:backend-domain', confidence: 'INFERRED', moves: hostnameMoves,
+        evidence: capEvidence([...evidence, ...hostnameMoves.flatMap(move => move.node.evidence)], warnings),
+        warnings };
+    }
+    return this.resolveTargetBackend(context, upstream, route, evidence, warnings);
   }
 
   /**
@@ -612,6 +671,7 @@ export class NginxResolver implements PathResolver {
   private resolveTargetBackend(
     context: ResolverContext,
     upstream: TopologyNode,
+    route: TopologyNode | undefined,
     evidence: Evidence[],
     warnings: string[],
   ): ResolutionResult {
@@ -668,7 +728,8 @@ export class NginxResolver implements PathResolver {
         };
       }
       case 'hostname': {
-        const domains = context.index.lookup.domain.get(normalizeDomain(target.host)) ?? [];
+        const host = normalizeDomain(target.host);
+        const domains = this.backendDomains(context, route, host);
         if (domains.length === 0) {
           return {
             rule: 'nginx:backend',
@@ -679,14 +740,14 @@ export class NginxResolver implements PathResolver {
             ],
           };
         }
-        const forwarded = this.forwardedQuery(context, upstream);
+        const forwarded = this.forwardedQuery(context, route);
         if (!forwarded) return { rule: 'nginx:backend-domain', moves: [], warnings: [`Cannot safely determine the forwarded request for upstream ${upstream.id}; branch stops.`] };
         warnings.push(`Backend "${target.host}" of upstream ${upstream.id} is a hostname; continuing through its existing DOMAIN node(s). Forwarded Host and URI are inferred from proxy_pass; uncollected header overrides or rewrites may change routing.`);
         return {
           rule: 'nginx:backend-domain',
           confidence: 'INFERRED',
           evidence: capEvidence([...evidence, ...domains.flatMap(domain => domain.evidence)], warnings),
-          moves: domains.sort((a, b) => a.id.localeCompare(b.id)).map(domain => ({ node: domain, query: { ...forwarded, host: normalizeDomain(target.host) } })),
+          moves: domains.map(domain => ({ node: domain, query: { ...forwarded, host } })),
           warnings,
         };
       }

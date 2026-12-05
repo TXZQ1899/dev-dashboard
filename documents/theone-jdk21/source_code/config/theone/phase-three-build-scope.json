@@ -1,0 +1,13 @@
+{
+  "appId": 1532,
+  "config": 18557,
+  "gitRef": "refs/heads/release-test-jdk21",
+  "gitUrl": "https://codeup.aliyun.com/61a9cf2465322dff5b9e01f2/fosun-fyh/backend-order/hotels/phoenix.git",
+  "jenkins": "http://10.58.9.227:8080",
+  "operators": [
+    "tangwei1"
+  ],
+  "resourceId": 38516,
+  "resourceType": 167,
+  "runtimeBase": "http://devopspkg.folidaymall.com/install_packages/theone-jdk21/phoenix-order/1.0.0/"
+}

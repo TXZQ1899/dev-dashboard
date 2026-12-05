@@ -1,0 +1,6 @@
+-Dtheone.jdk21.phase1.appId=1916
+-Dtheone.jdk21.phase2.configId=18556
+-Dtheone.jdk21.phase2.resourceTypeId=166
+-Dtheone.jdk21.phase2.jenkins=http://10.58.9.227:8080
+-Dtheone.jdk21.phase3.configId=18557
+-Dtheone.jdk21.phase3.resourceTypeId=167

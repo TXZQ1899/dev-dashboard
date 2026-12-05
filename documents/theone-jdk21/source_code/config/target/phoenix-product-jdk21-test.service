@@ -1,0 +1,18 @@
+[Unit]
+Description=Phoenix Product JDK 21 TEST deployment
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=phoenixproduct
+Group=phoenixproduct
+WorkingDirectory=/var/lib/phoenix-product-jdk21-test
+EnvironmentFile=/etc/theone-test/phoenix-product.env
+ExecStart=/opt/jdk-21/bin/java -Xms128m -Xmx768m -jar /opt/theone-test/phoenix-product-jdk21/current/phoenix-product-web-exec.jar --spring.profiles.active=test --server.address=127.0.0.1 --server.port=6001 --server.servlet.context-path=/phoenix/admin --spring.cloud.nacos.discovery.register-enabled=false --spring.cloud.service-registry.auto-registration.enabled=false --xxljob.admin.addresses= --xxljob.executor.appName= --xxljob.executor.address= --xxljob.executor.ip=127.0.0.1 --xxljob.executor.port=16001 --xxljob.executor.logPath=/var/lib/phoenix-product-jdk21-test/job-log --management.endpoints.web.exposure.include=health --management.endpoint.health.show-details=never --logging.file=/var/lib/phoenix-product-jdk21-test/logs
+Restart=no
+TimeoutStopSec=25
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=full
+UMask=0077

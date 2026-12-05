@@ -23,8 +23,19 @@ export type App = {
   appType?: string;
   http: string;
   port: string;
+  productionVersion?: { status: 'found' | 'not_found' | 'no_deployment'; code: string; id: string; createTime: number | null };
   envs: Record<Env, Deployment[]>;
 };
+export function productionVersionTime(app: App): string {
+  if (app.productionVersion?.status !== 'found') return '';
+  const match = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:-|$)/.exec(app.productionVersion.code);
+  if (!match) return '';
+  const [, y, m, d, h, min, s] = match;
+  const date = new Date(Date.UTC(+y, +m - 1, +d, +h, +min, +s));
+  if (date.getUTCFullYear() !== +y || date.getUTCMonth() !== +m - 1 || date.getUTCDate() !== +d ||
+      date.getUTCHours() !== +h || date.getUTCMinutes() !== +min || date.getUTCSeconds() !== +s) return '';
+  return `${y}-${m}-${d} ${h}:${min}:${s}`;
+}
 function stableRecord(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableRecord).join(',')}]`;
   if (value !== null && typeof value === 'object') {

@@ -5,11 +5,11 @@ import re
 import uuid
 
 LEGACY_TENANT = 'legacy-aliyun'
-CLOUD_SOURCES = ('ecs', 'clb', 'nat', 'dms', 'cloud-dns')
+CLOUD_SOURCES = ('ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'waf')
 
 
 def sources_for(tenant):
-    return [source for source in CLOUD_SOURCES if source != 'cloud-dns' or tenant['auth']['mode'] != 'cookie']
+    return [source for source in CLOUD_SOURCES if source not in ('cloud-dns', 'waf') or tenant['auth']['mode'] != 'cookie']
 
 
 def stamp():

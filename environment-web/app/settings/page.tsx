@@ -27,7 +27,7 @@ type Version = {
   kind: string;
   note?: string;
   error?: string;
-  counts?: { applications: number; repositories: number; servers: number; ecs?: number; clb?: number | null; nat?: number | null; dnat?: number | null; dms?: number | null };
+  counts?: { applications: number; repositories: number; servers: number; ecs?: number; clb?: number | null; nat?: number | null; dnat?: number | null; dms?: number | null; wafDomains?: number | null };
 };
 type Topology = {
   id: string;
@@ -225,7 +225,7 @@ export default function SettingsPage() {
       rootPasswordAlt2,
     };
   }
-  async function syncSource(source: 'codeup' | 'devops' | 'ecs' | 'clb' | 'nat' | 'dms' | 'cloud-dns' | 'aliyun' | 'jumpserver') {
+  async function syncSource(source: 'codeup' | 'devops' | 'ecs' | 'clb' | 'nat' | 'dms' | 'cloud-dns' | 'waf' | 'aliyun' | 'jumpserver') {
     setBusy(true);
     setError('');
     try {
@@ -234,7 +234,7 @@ export default function SettingsPage() {
       setRootPasswordAlt1('');
       setRootPasswordAlt2('');
       setCookies({ devops: '', jumpserver: '' });
-      const data = await post(`sync/${source}`, ['ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'aliyun'].includes(source) && cloudTenant ? { tenantId: cloudTenant } : {});
+      const data = await post(`sync/${source}`, ['ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'waf', 'aliyun'].includes(source) && cloudTenant ? { tenantId: cloudTenant } : {});
       setMessage(`${source} 独立同步任务已启动`);
       setState(data);
     } catch (e) {
@@ -297,6 +297,7 @@ export default function SettingsPage() {
     nat: 'NAT',
     dms: 'DMS',
     'cloud-dns': 'DNS',
+    'waf': 'WAF',
     jumpserver: 'JumpServer',
     codeup: '云效',
     devops: 'DevOps',
@@ -426,6 +427,7 @@ export default function SettingsPage() {
                 <Button disabled={busy || !sourceEnabled('clb')} variant="outline" title={sourceReason('clb')} onClick={() => syncSource('clb')}>单独同步 CLB</Button>
                 <Button disabled={busy || !sourceEnabled('nat')} variant="outline" title={sourceReason('nat')} onClick={() => syncSource('nat')}>单独同步 NAT</Button>
                 <Button disabled={busy || !sourceEnabled('cloud-dns')} variant="outline" title={sourceReason('cloud-dns')} onClick={() => syncSource('cloud-dns')}>单独同步 DNS</Button>
+                <Button disabled={busy || !sourceEnabled('waf')} variant="outline" title={sourceReason('waf')} onClick={() => syncSource('waf')}>单独同步 WAF</Button>
                 <Button disabled={busy || !sourceEnabled('dms')} variant="outline" title={sourceReason('dms')} onClick={() => syncSource('dms')}>单独同步 DMS</Button>
                 <Button disabled={busy || !sourceEnabled('jumpserver')} variant="outline" title={sourceReason('jumpserver')} onClick={() => syncSource('jumpserver')}>单独同步 JumpServer</Button>
                 <Button disabled={busy || !sourceEnabled('devops')} variant="outline" title={sourceReason('devops')} onClick={() => syncSource('devops')}>单独同步 DevOps</Button>
@@ -660,7 +662,7 @@ export default function SettingsPage() {
                         </TableCell>
                         <TableCell>
                           {v.counts
-                            ? `${v.counts.applications} 应用 / ${v.counts.repositories} 仓库 / ${v.counts.servers} 堡垒机资产 / ${v.counts.ecs ?? '—'} ECS / ${v.counts.clb ?? '未采集'} CLB / ${v.counts.nat ?? '未采集'} NAT / ${v.counts.dnat ?? '未采集'} DNAT / ${v.counts.dms ?? '未采集'} DMS`
+                            ? `${v.counts.applications} 应用 / ${v.counts.repositories} 仓库 / ${v.counts.servers} 堡垒机资产 / ${v.counts.ecs ?? '—'} ECS / ${v.counts.clb ?? '未采集'} CLB / ${v.counts.nat ?? '未采集'} NAT / ${v.counts.dnat ?? '未采集'} DNAT / ${v.counts.dms ?? '未采集'} DMS / ${v.counts.wafDomains ?? '未采集'} WAF 域名`
                             : '—'}
                         </TableCell>
                         <TableCell>{v.error || v.note || '—'}</TableCell>

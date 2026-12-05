@@ -1,0 +1,18 @@
+{
+  "checksumFiles": [
+    "amazon-corretto-21.0.13.1-theone-linux-x64.tar.gz.sha256",
+    "spring-boot-jdk21-runtime-1.0.0.tar.gz.sha256"
+  ],
+  "directory": "/data/devops/install_packages/theone-jdk21/phoenix-order/1.0.0",
+  "members": [
+    "spring-boot-jdk21-runtime/",
+    "spring-boot-jdk21-runtime/configure.sh",
+    "spring-boot-jdk21-runtime/health.sh",
+    "spring-boot-jdk21-runtime/install.sh",
+    "spring-boot-jdk21-runtime/phoenix-order-jdk21-test.service",
+    "spring-boot-jdk21-runtime/runtime.properties",
+    "spring-boot-jdk21-runtime/start.sh",
+    "spring-boot-jdk21-runtime/stop.sh"
+  ],
+  "template": "spring-boot-jdk21-runtime-1.0.0.tar.gz"
+}

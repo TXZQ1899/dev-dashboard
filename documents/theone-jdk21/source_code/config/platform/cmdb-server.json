@@ -1,0 +1,27 @@
+{
+  "connectors": [
+    {
+      "URIEncoding": "UTF-8",
+      "address": "127.0.0.1",
+      "connectionTimeout": "20000",
+      "port": "18080",
+      "protocol": "HTTP/1.1",
+      "redirectPort": "8443"
+    }
+  ],
+  "contexts": [
+    {
+      "docBase": "/opt/devops-jdk21-lab/apps/cmdb-web",
+      "path": "/cmdb-web",
+      "reloadable": "false",
+      "sessionCookieName": "JSESSIONID_JDK21_CMDB"
+    }
+  ],
+  "host": {
+    "appBase": "webapps",
+    "autoDeploy": "false",
+    "name": "localhost",
+    "unpackWARs": "true"
+  },
+  "shutdownPort": "-1"
+}

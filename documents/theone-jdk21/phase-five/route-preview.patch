@@ -1,0 +1,59 @@
+--- Jdk21RoutePreviewController.java
++++ Jdk21RoutePreviewController.java
+@@ -115,6 +115,15 @@
+             result.put("gitUrl",plainUrl(string(record,"repository")));
+             result.put("buildMappingVerified",Boolean.FALSE);
+             result.put("actions",actions(db,type));
++            if (Jdk21Routing.phoenix(configId,appId)) {
++                List<Map<String,Object>> plans = db.queryForList(
++                    "SELECT r.id resourceId,v.id vmId,v.ip ip,p.id planId,p.status status " +
++                    "FROM to_scene_resource r JOIN to_vm v ON v.id=r.vm_id JOIN to_plan p ON p.object_id=r.id " +
++                    "WHERE r.scene_id=283 AND r.resource_type_id=? AND r.IS_VALID='Y' " +
++                    "AND r.resource_name='TEST-phoenix-order-JDK21-DEPLOY-1532' AND v.id=2969 " +
++                    "AND v.ip='10.58.9.227' AND p.scene_id=283 AND p.object_type='jdk21_order_test'",type);
++                if (plans.size()==1) result.put("nativePlan",plans.get(0));
++            }
+         }
+         response.setCharacterEncoding("UTF-8");
+         if ("json".equals(format)) {
+@@ -138,7 +147,7 @@
+     private List<Map<String,Object>> actions(JdbcTemplate db, Long type) {
+         List<Map<String,Object>> found = db.queryForList(
+             "SELECT id,action_type_id actionId,is_valid active FROM to_resource_action "
+-            + "WHERE resource_type_id=? ORDER BY id",type);
++            + "WHERE resource_type_id=? ORDER BY CASE WHEN is_valid='Y' THEN 0 ELSE 1 END,id",type);
+         List<Map<String,Object>> result = new ArrayList<Map<String,Object>>();
+         for (int i=0; i<ACTIONS.length; i++) {
+             Map<String,Object> task = new LinkedHashMap<String,Object>();
+@@ -202,7 +211,16 @@
+         }
+         out.print("</table>");
+         List<Map<String,Object>> targets = (List<Map<String,Object>>) data.get("targets");
+-        if (targets.isEmpty()) out.print("<p>当前无部署记录和场景资源。</p>");
++        Map<String,Object> nativePlan = (Map<String,Object>) data.get("nativePlan");
++        if (nativePlan != null) {
++            out.print("<h2>独立 TEST 部署</h2><table>");
++            row(out,"VM / IP",nativePlan.get("vmId")+" · "+nativePlan.get("ip"));
++            row(out,"场景资源 / 计划",nativePlan.get("resourceId")+" · "+nativePlan.get("planId"));
++            row(out,"最近计划状态",nativePlan.get("status"));
++            out.print("</table><p><a href='phoenix-order/deploy'>查看 TEST 部署及执行记录</a></p>");
++        } else if (targets.isEmpty()) {
++            out.print("<p>当前无部署记录和场景资源。</p>");
++        }
+         for (Map<String,Object> target : targets) {
+             out.print("<table>");
+             row(out,"部署 ID",target.get("deployId"));
+@@ -216,6 +234,13 @@
+             int i = 0;
+             for (Map<String,Object> task : (List<Map<String,Object>>) data.get("actions")) {
+                 String state = "DISABLED".equals(task.get("status")) ? "待实现 · 禁用" : string(task,"status");
++                if (nativePlan != null && "ENABLED".equals(state)) {
++                    int id = ((Number)task.get("actionTypeId")).intValue();
++                    if (id==8) state = "试点使用 journald";
++                    else if (id==19) state = "本轮跳过 Anchor";
++                    else if (id==25 || id==24) state = "本轮保留回环监听";
++                    else state = "已接入独立计划";
++                }
+                 row(out,(++i)+". "+task.get("name"),state);
+             }
+             out.print("</table>");

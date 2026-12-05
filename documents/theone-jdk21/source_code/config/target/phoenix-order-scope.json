@@ -1,0 +1,14 @@
+{
+  "anchor": "disabled",
+  "appId": 1532,
+  "bind": "127.0.0.1",
+  "configId": 18557,
+  "enabled": true,
+  "host": "10.58.9.227",
+  "logging": "journald",
+  "nacos": "10.58.1.112:8848",
+  "port": 6003,
+  "runId": "635b54e7-bee7-4cce-964a-e83a5c5c1b1a",
+  "sceneId": 283,
+  "vmId": 2969
+}

@@ -393,7 +393,7 @@ function reachableTypesFrom(
     }
     frontier = next;
   }
-  const order: NodeType[] = ['DOMAIN', 'EIP', 'NAT_GATEWAY', 'DNAT_RULE', 'CLB', 'CLB_LISTENER', 'SERVER_GROUP', 'HOST', 'ENDPOINT', 'NGINX_ROUTE', 'UPSTREAM', 'APPLICATION', 'DEPLOYMENT', 'REPOSITORY'];
+  const order: NodeType[] = ['DOMAIN', 'WAF', 'WAF_ORIGIN', 'EIP', 'NAT_GATEWAY', 'DNAT_RULE', 'CLB', 'CLB_LISTENER', 'SERVER_GROUP', 'HOST', 'ENDPOINT', 'NGINX_ROUTE', 'UPSTREAM', 'APPLICATION', 'DEPLOYMENT', 'REPOSITORY'];
   return order.filter(type => found.has(type));
 }
 

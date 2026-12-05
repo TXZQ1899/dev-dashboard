@@ -1,0 +1,16 @@
+[Unit]
+Description=TheOne lab phoenix-order TEST build broker
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/bin/python3 /opt/devops-jdk21-lab/phase-three/broker.py
+WorkingDirectory=/opt/devops-jdk21-lab/phase-three
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0027
+PrivateTmp=true
+ProtectSystem=full
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_SETGID CAP_SETUID CAP_CHOWN
+Restart=on-failure
+RestartSec=5

@@ -8,6 +8,7 @@ import { buildNginxEdges } from './edge-builders/nginx.ts';
 import { buildApplicationNodes } from './node-builders/applications.ts';
 import { buildAppPortNodes } from './node-builders/app-ports.ts';
 import { buildCloudNodes } from './node-builders/cloud.ts';
+import { buildWafNodes } from './node-builders/waf.ts';
 import { buildDnsNodes } from './node-builders/dns.ts';
 import { buildHostNodes } from './node-builders/hosts.ts';
 import { buildNginxNodes } from './node-builders/nginx.ts';
@@ -43,6 +44,7 @@ export function buildTopology(input: SnapshotInput, generatedAt = new Date().toI
   buildApplicationEdges(graph, applications, hosts);
   buildAppPortEdges(graph, appPorts, hosts);
   buildDnsEdges(graph, dns, cloud, hosts);
+  buildWafNodes(graph, input, dns, hosts);
   buildCloudEdges(graph, cloud, hosts);
   buildNginxEdges(graph, nginx, hosts);
 

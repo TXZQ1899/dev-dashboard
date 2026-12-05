@@ -90,6 +90,14 @@ export function buildNginxNodes(graph: GraphCollector, input: SnapshotInput): Ng
         port: normalizePort(backend.port),
         resolution: text(backend.resolution),
       })).filter(backend => backend.host);
+      if (Array.isArray(route.backends)) {
+        const previous = asArray<typeof backends[number]>(routeNode.attributes.recordedBackends);
+        const unique = new Map([...previous, ...backends].map(backend => [JSON.stringify(backend), backend]));
+        routeNode.attributes.recordedBackends = [...unique.values()];
+      }
+      // Retain the observed upstream hostnames and ports for request-aware DNS traversal.
+      const recorded = asArray<{host: string; port: string; resolution: string}>(upstreamNode.attributes.recordedBackends);
+      upstreamNode.attributes.recordedBackends = [...recorded, ...backends];
       for (const backend of backends) {
         // Only concrete IP backends can support an endpoint identity. Hostnames,
         // localhost, Nginx variables, and dynamic targets stay on the upstream

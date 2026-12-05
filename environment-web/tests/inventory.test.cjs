@@ -24,6 +24,15 @@ const sandbox = {
 };
 vm.runInNewContext(output, sandbox);
 const { info, apps, stats, singles } = sandbox.exports;
+test('production version time comes from the version code and rejects invalid or missing dates', () => {
+  const time = sandbox.exports.productionVersionTime;
+  assert.equal(time({productionVersion:{status:'found',code:'20260825-190649-1905-master-caojl1'}}), '2026-08-25 19:06:49');
+  assert.equal(time({productionVersion:{status:'found',code:'20260230-190649-1905'}}), '');
+  assert.equal(time({productionVersion:{status:'found',code:'20260825-250000-1905'}}), '');
+  assert.equal(time({productionVersion:{status:'found',code:'invalid'}}), '');
+  assert.equal(time({productionVersion:{status:'not_found',code:'20260825-190649-1905'}}), '');
+  assert.equal(time({}), '');
+});
 test('duplicate static deployment is displayed once; distinct deployments and metadata remain', () => {
   const first = {ip:'10.179.1.224',deploy:'16411',config:'14703',status:'成功',error:'',port:'8001',lastPublishedAt:'2026-08-28 11:04:20'};
   const duplicate = Object.fromEntries(Object.entries(first).reverse());

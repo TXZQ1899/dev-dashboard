@@ -1,0 +1,20 @@
+[Unit]
+Description=DevOps JDK 21 lab HTTP gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=devops-jdk21-lab
+Group=devops-jdk21-lab
+WorkingDirectory=/opt/devops-jdk21-lab/nginx
+UMask=0027
+PrivateTmp=true
+NoNewPrivileges=true
+ExecStart=/sbin/nginx -p /opt/devops-jdk21-lab/nginx/ -c conf/nginx.conf
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

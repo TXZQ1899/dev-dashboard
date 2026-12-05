@@ -1,0 +1,24 @@
+<settings>
+  <profiles>
+    <profile>
+      <id>fosun</id>
+      <repositories>
+        <repository>
+          <id>maven-public</id>
+          <url>https://nexus.folidaymall.com/repository/maven-public/</url>
+          <releases><enabled>true</enabled></releases>
+          <snapshots><enabled>true</enabled></snapshots>
+        </repository>
+      </repositories>
+      <pluginRepositories>
+        <pluginRepository>
+          <id>maven-public</id>
+          <url>https://nexus.folidaymall.com/repository/maven-public/</url>
+          <releases><enabled>true</enabled></releases>
+          <snapshots><enabled>true</enabled></snapshots>
+        </pluginRepository>
+      </pluginRepositories>
+    </profile>
+  </profiles>
+  <activeProfiles><activeProfile>fosun</activeProfile></activeProfiles>
+</settings>

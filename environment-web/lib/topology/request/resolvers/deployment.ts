@@ -10,8 +10,9 @@
  *      Level 2  IP + Port (no env)       -> EXACT   (unique)
  *      Level 3  IP only, single deploy   -> INFERRED
  *      Level 4  IP only, multiple        -> AMBIGUOUS
- *    Port matching is strict numeric equality; an unknown/any endpoint port or
- *    a non-numeric deployment port falls back to host-wide (IP-only) matching.
+ *    With a known endpoint port, use a matching declaration first. If none
+ *    exists, a PID-owned Tomcat listener can identify a deployment whose port
+ *    is unrecorded. Unknown/any endpoint ports use host-wide matching.
  *    When the query carries an environment, only deployments of that
  *    environment are considered; an empty env-filtered pool returns no
  *    candidates rather than leaking a foreign-environment deployment.
@@ -26,9 +27,10 @@
  * while the DevOps endpoint identity uses protocol 'unknown', so the node ids
  * differ even though ip:port is the same.
  */
-import { normalizeIp, normalizePort, text } from '../../common.ts';
+import { asRecord, normalizeIp, normalizePort, text } from '../../common.ts';
 import type { Confidence, Evidence, TopologyNode } from '../../types.ts';
 import type { GraphIndex } from '../../path-explorer.ts';
+import { protocolMatches } from '../endpoint.ts';
 import {
   RESERVED_RESOLVER_NAMES,
   type PathResolver,
@@ -67,6 +69,21 @@ function deploymentsByIp(index: GraphIndex, ip: string): TopologyNode[] {
     deploymentsByIpCache.set(index, byIp);
   }
   return byIp.get(normalizeIp(ip)) ?? [];
+}
+
+function observedTomcat(endpoint: TopologyNode, port: string) {
+  if (!protocolMatches(endpoint.identity.protocol, 'tcp')) return null;
+  const identity = asRecord(endpoint.attributes.runtimeTomcatIdentity);
+  const app = text(identity.app);
+  const assetId = text(identity.assetId);
+  const pid = identity.pid;
+  if (!app || !assetId || typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || text(identity.port) !== port) return null;
+
+  const listener = endpoint.evidence.filter(e => e.source === 'jumpserver' && e.reference === 'environment-web/lib/jumpserver-snapshot.json inspection.appPorts');
+  const process = endpoint.evidence.filter(e => e.source === 'jumpserver' && e.reference === 'environment-web/lib/jumpserver-snapshot.json inspection.processes and inspection.appPorts');
+  if (listener.length !== 1 || process.length !== 1 || listener[0].sourceId !== `${assetId}:Tomcat:${port}` ||
+      process[0].sourceId !== `${assetId}:${pid}:${port}:tomcat-identity`) return null;
+  return { app, pid, evidence: [...listener, ...process] };
 }
 
 // ---------------------------------------------------------------------------
@@ -111,18 +128,20 @@ export class DeploymentResolver implements PathResolver {
 
     const endpointPort = normalizePort(endpoint.identity.port);
     const hasNumericPort = endpointPort !== 'unknown' && endpointPort !== 'any' && /^\d+$/.test(endpointPort);
+    const queryEnv = context.environment;
+    const tomcat = hasNumericPort ? observedTomcat(endpoint, endpointPort) : null;
+    const appName = (deployment: TopologyNode) => context.index.nodeById.get(`application:${text(deployment.identity.appId)}`)?.label;
 
-    let pool: TopologyNode[];
-    let usedPortMatch: boolean;
+    let pool = candidates;
+    let tomcatFallback = false;
     if (hasNumericPort) {
-      // The endpoint carries a concrete arrival port (e.g. a CLB
-      // BackendServerPort like 80 on a shared nginx host): only deployments on
-      // that exact port are eligible. Falling back to every host deployment
-      // here would explode into dozens of AMBIGUOUS branches on shared hosts
-      // and mask the real nginx chain; an unmatched port is retained as an
-      // unresolved gap instead.
-      const exact = candidates.filter(deployment => normalizePort(deployment.identity.port) === endpointPort);
-      if (exact.length === 0) {
+      pool = candidates.filter(deployment => normalizePort(deployment.identity.port) === endpointPort);
+      if (pool.length === 0 && tomcat) {
+        pool = candidates.filter(deployment => (!queryEnv || deployment.environment === queryEnv) &&
+          normalizePort(deployment.identity.port) === 'unknown' && appName(deployment) === tomcat.app);
+        tomcatFallback = pool.length > 0;
+      }
+      if (pool.length === 0) {
         const unknownPortCount = candidates.filter(d => normalizePort(d.identity.port) === 'unknown').length;
         return {
           rule: 'deployment:endpoint',
@@ -134,16 +153,9 @@ export class DeploymentResolver implements PathResolver {
           ],
         };
       }
-      pool = exact;
-      usedPortMatch = true;
-    } else {
-      // Port-unknown endpoint: host-wide (IP-only) inference is the best V1 can do.
-      pool = candidates;
-      usedPortMatch = false;
     }
 
     // Environment filter: only the requested environment is eligible.
-    const queryEnv = context.environment;
     if (queryEnv) {
       const envFiltered = pool.filter(deployment => deployment.environment === queryEnv);
       if (envFiltered.length === 0) {
@@ -151,7 +163,7 @@ export class DeploymentResolver implements PathResolver {
           rule: 'deployment:endpoint',
           moves: [],
           warnings: [
-            `No DevOps deployment on ${ip}${usedPortMatch ? `:${endpointPort}` : ''} matches environment ${queryEnv}; the host has deployments in other environments only.`,
+            `No DevOps deployment on ${ip}${hasNumericPort ? `:${endpointPort}` : ''} matches environment ${queryEnv}; the host has deployments in other environments only.`,
           ],
         };
       }
@@ -161,12 +173,12 @@ export class DeploymentResolver implements PathResolver {
     // Runtime appPorts can disambiguate overlapping DevOps declarations only
     // when every recorded listener observation agrees on one Java app name.
     let runtimeSelected = false;
-    if (usedPortMatch && pool.length > 1 && endpoint.attributes.runtimeKind === 'Java' && Array.isArray(endpoint.attributes.runtimePids) && endpoint.attributes.runtimePids.length > 0) {
+    if (hasNumericPort && pool.length > 1 && endpoint.attributes.runtimeKind === 'Java' && Array.isArray(endpoint.attributes.runtimePids) && endpoint.attributes.runtimePids.length > 0) {
       const observations = endpoint.evidence.filter(e => e.source === 'jumpserver' && e.reference === 'environment-web/lib/jumpserver-snapshot.json inspection.appPorts');
       const app = typeof endpoint.attributes.runtimeApp === 'string' ? endpoint.attributes.runtimeApp : '';
       const expected = `Runtime Java ${app} listening on ${ip}:${endpointPort}`;
       if (app && observations.length > 0 && observations.every(e => e.detail === expected)) {
-        const matched = pool.filter(deployment => context.index.nodeById.get(`application:${text(deployment.identity.appId)}`)?.label === app);
+        const matched = pool.filter(deployment => appName(deployment) === app);
         if (matched.length === 1) {
           pool = matched;
           runtimeSelected = true;
@@ -174,29 +186,47 @@ export class DeploymentResolver implements PathResolver {
       }
     }
 
+    let selectedTomcat = tomcatFallback ? tomcat : null;
+    if (tomcat && !tomcatFallback && pool.length > 1) {
+      const matched = pool.filter(deployment => appName(deployment) === tomcat.app);
+      if (matched.length === 1) {
+        pool = matched;
+        selectedTomcat = tomcat;
+      }
+    }
+
     // Runtime-name correlation is inferred even when the observation is direct.
     const confidence: Confidence =
-      pool.length > 1 ? 'AMBIGUOUS' : runtimeSelected ? 'INFERRED' : usedPortMatch ? 'EXACT' : 'INFERRED';
+      pool.length > 1 ? 'AMBIGUOUS' : hasNumericPort && !runtimeSelected && !selectedTomcat ? 'EXACT' : 'INFERRED';
 
     const warnings: string[] = [];
-    const evidence: Evidence[] = [...endpoint.evidence];
+    const evidence: Evidence[] = selectedTomcat
+      ? [...selectedTomcat.evidence, ...endpoint.evidence.filter(e => !selectedTomcat.evidence.includes(e))]
+      : [...endpoint.evidence];
     for (const deployment of pool) evidence.push(...deployment.evidence);
 
-    if (runtimeSelected) {
+    if (selectedTomcat) {
+      const observation = `PID ${selectedTomcat.pid} owns ${ip}:${endpointPort}; its Tomcat instance and anchor domain identify ${selectedTomcat.app}.`;
+      if (tomcatFallback) {
+        warnings.push(`${observation} ${pool.length === 1 ? 'The deployment port is unrecorded; deployment ownership is inferred from the process observation.' : `${pool.length} matching deployments have unrecorded ports; all are kept as AMBIGUOUS candidates.`}`);
+      } else {
+        warnings.push(`${observation} Deployment ownership is inferred from the process observation.`);
+      }
+    } else if (runtimeSelected) {
       warnings.push(`Runtime Java listener ${endpoint.attributes.runtimeApp} on ${ip}:${endpointPort} uniquely matches the application name; deployment ownership is inferred from the observed process name.`);
     } else if (pool.length > 1) {
-      const detail = usedPortMatch
+      const detail = hasNumericPort
         ? `${pool.length} deployments on ${ip}:${endpointPort}`
         : `${pool.length} deployments on host ${ip} (port ${endpointPort} is unknown or unmatched)`;
       warnings.push(`${detail} equally match endpoint ${endpoint.id}; all are kept as AMBIGUOUS candidates.`);
-    } else if (!usedPortMatch) {
+    } else if (!hasNumericPort) {
       warnings.push(
         `Endpoint ${endpoint.id} port ${endpointPort} has no exact numeric port match; deployment ${pool[0].id} inferred by host IP only (INFERRED).`,
       );
     }
 
     return {
-      rule: `deployment:endpoint:${usedPortMatch ? 'ip-port' : 'ip-only'}`,
+      rule: `deployment:endpoint:${tomcatFallback ? 'tomcat-listener' : hasNumericPort ? 'ip-port' : 'ip-only'}`,
       confidence,
       evidence: capEvidence(evidence, warnings),
       moves: pool

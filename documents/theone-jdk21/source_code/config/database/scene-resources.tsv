@@ -1,0 +1,5 @@
+id	scene_id	vm_id	resource_type_id	resource_name	is_valid
+38516	283	3254	164	PHOENIX-JDK21-BUILD-CHECK	Y
+38517	283	2969	165	TEST-phoenix-product-JDK21-DEPLOY-1508	Y
+38519	283	2969	167	TEST-phoenix-order-JDK21-DEPLOY-1532	Y
+38520	283	2969	168	TEST-phoenix-order-JDK21-RESTART-1532	Y

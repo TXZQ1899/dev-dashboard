@@ -308,6 +308,7 @@ test('framework: reserved resolver names exist but ship no implementations', asy
     'NatResolver',
     'NginxResolver',
     'RepositoryResolver',
+    'WafResolver',
   ]);
   const registry = new ResolverRegistry();
   for (const name of Object.values(RESERVED_RESOLVER_NAMES)) {

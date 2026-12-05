@@ -1,0 +1,65 @@
+{
+  "dubbo.properties": {
+    "dubbo.application.name": "devops-jdk21-lab-cmdb",
+    "dubbo.protocol.port": "28082"
+  },
+  "resources.properties": {
+    "shiro.uid.cookie.domain": ""
+  },
+  "spring-config-jms-processor.xml": [
+    {
+      "class": "org.springframework.jms.listener.DefaultMessageListenerContainer",
+      "id": "hostRegisterListenerContainer",
+      "property": "autoStartup",
+      "value": "false"
+    },
+    {
+      "class": "org.springframework.jms.listener.DefaultMessageListenerContainer",
+      "id": "monitorRegisterListenerContainer",
+      "property": "autoStartup",
+      "value": "false"
+    },
+    {
+      "class": "org.springframework.jms.listener.DefaultMessageListenerContainer",
+      "id": "appHostRelationListenerContainer",
+      "property": "autoStartup",
+      "value": "false"
+    },
+    {
+      "class": "org.springframework.jms.listener.DefaultMessageListenerContainer",
+      "id": "hostFreeListenerContainer",
+      "property": "autoStartup",
+      "value": "false"
+    },
+    {
+      "class": "org.springframework.jms.listener.DefaultMessageListenerContainer",
+      "id": "hostStatusListenerContainer",
+      "property": "autoStartup",
+      "value": "false"
+    }
+  ],
+  "spring-config-quartz-empty.xml": [
+    {
+      "class": "org.springframework.scheduling.quartz.SchedulerFactoryBean",
+      "id": "scheduler",
+      "property": "autoStartup",
+      "value": "false"
+    }
+  ],
+  "spring-config-quartz.xml": [
+    {
+      "class": "org.springframework.scheduling.quartz.SchedulerFactoryBean",
+      "id": "scheduler",
+      "property": "autoStartup",
+      "value": "false"
+    }
+  ],
+  "spring-config-shiro.xml": [
+    {
+      "class": "org.apache.shiro.web.session.mgt.OnlineWebSessionManager",
+      "id": "sessionManager",
+      "property": "sessionValidationSchedulerEnabled",
+      "value": "false"
+    }
+  ]
+}

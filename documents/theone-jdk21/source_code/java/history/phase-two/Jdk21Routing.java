@@ -1,0 +1,49 @@
+package com.lvmama.ops.deploy.extra;
+
+public final class Jdk21Routing {
+    public static final String RESOURCE_CODE = "spring-boot-jdk21-test";
+    private static final String INSTANCE_ID = System.getProperty("theone.jdk21.phase2.configId", "");
+    private static final String RESOURCE_ID = System.getProperty("theone.jdk21.phase2.resourceTypeId", "");
+    private static final String JENKINS = System.getProperty("theone.jdk21.phase2.jenkins", "");
+    public static final String JOB = "JDK_21_Jar";
+    public static final String ARTIFACT = "app-api-exec.jar";
+
+    private Jdk21Routing() {}
+
+    public static boolean existingAppPreview(Object configId, Object appId) {
+        return configId != null && appId != null && !INSTANCE_ID.isEmpty()
+            && INSTANCE_ID.equals(configId.toString()) && "1433".equals(appId.toString());
+    }
+
+    public static boolean scoped(Object configId, Object appId) {
+        return existingAppPreview(configId, appId)
+            || (configId != null && "18555".equals(configId.toString()) && Jdk21PhaseOne.pilot(appId));
+    }
+
+    public static Long resourceType(String env, String appType, Object appId, Object configId, String instanceJdk) {
+        if (!"TEST".equalsIgnoreCase(env) || !"JDK21".equals(instanceJdk)) {
+            if ("TEST".equalsIgnoreCase(env) && scoped(configId, appId) && !"app".equalsIgnoreCase(appType)) {
+                throw new IllegalStateException("JDK21 preview requires a JAR application");
+            }
+            return null;
+        }
+        if (!"app".equalsIgnoreCase(appType) || !scoped(configId, appId) || JENKINS.isEmpty() || RESOURCE_ID.isEmpty())
+            throw new IllegalStateException("JDK21 TEST has no scoped Jenkins or resource mapping");
+        return Long.valueOf(RESOURCE_ID);
+    }
+
+    public static String jenkins() {
+        return JENKINS;
+    }
+
+    public static void forbidExecution(Object configId, Object appId) {
+        if (scoped(configId, appId)) throw new Jdk21PhaseOne.DeploymentClosed();
+        Jdk21PhaseOne.closeDeployment(appId);
+    }
+
+    public static String ref(String ref) {
+        if (ref == null || ref.trim().isEmpty()) return null;
+        ref = ref.trim();
+        return ref.startsWith("refs/") ? ref : "refs/heads/" + ref;
+    }
+}

@@ -1,0 +1,20 @@
+{
+  "legacyRestartPlanId": 17000,
+  "operatorId": 1528,
+  "plans": {
+    "deploy": {
+      "actionId": 42,
+      "planId": 16999
+    },
+    "restart": {
+      "planId": 17002,
+      "resourceId": 38520,
+      "resourceTypeId": 168
+    },
+    "stop": {
+      "actionId": 44,
+      "planId": 17001
+    }
+  },
+  "resourceId": 38519
+}

@@ -138,6 +138,7 @@ class TenantCollectionTests(unittest.TestCase):
              patch.object(cloud, 'collect_nat_ak', return_value={}), \
              patch.object(cloud, 'normalize_nat', return_value={'available': True, 'collectedAt': '2026-10-23T01:00:00Z', 'gateways': []}), \
              patch.object(cloud, 'collect_dms_ak', side_effect=dms), \
+             patch.object(cloud, 'collect_waf_ak', return_value={'collectedAt': '2026-10-23T01:00:00Z', 'instances': [], 'available': True}), \
              patch.object(cloud, 'collect_dns_ak', return_value={'collectedAt': '2026-10-23T01:00:00Z', 'zones': [], 'available': True}), \
              patch.object(cloud.RpcClient, 'call', return_value={'Success': True, 'Tenant': {'Tid': 10}}):
             tasks, contexts, selected = cloud.build_tasks(self.saved, self.folder, source, tenant_id)
@@ -169,14 +170,26 @@ class TenantCollectionTests(unittest.TestCase):
                       [a, b], self.folder, write, read, replace_all=True)
         self.assertEqual({scope['tenantId'] for scope in read(path)['tenants']}, {a['id'], b['id']})
 
+    def test_waf_publish_preserves_uncollected_tenant(self):
+        a, b = tenancy.normalize(self.saved)['tenants']
+        def snapshot(tenant):
+            return cloud.scoped_snapshot({'collectedAt': 'old', 'instances': []}, tenant, 'waf', '')
+        path = self.folder/'waf-snapshot.json'
+        path.write_text(json.dumps(cloud.merge_snapshots({}, [snapshot(a), snapshot(b)], 'waf', True)))
+        write = lambda path, data: path.write_text(json.dumps(data))
+        read = lambda path, default={}: json.loads(path.read_text()) if path.exists() else default
+        cloud.publish({'task': snapshot(a)}, {'task': {'source': 'WAF', 'tenantId': a['id']}},
+                      [a, b], self.folder, write, read, replace_all=True)
+        self.assertEqual({scope['tenantId'] for scope in read(path)['tenants']}, {a['id'], b['id']})
+
     def test_two_accounts_collect_five_sources_and_zero_is_a_success(self):
         tasks, contexts, selected, results = self.run_tasks()
-        self.assertEqual(len(tasks), 10)
-        self.assertEqual({c['source'] for c in contexts.values()}, {'ECS', 'CLB', 'NAT', 'DMS', 'CLOUD-DNS'})
+        self.assertEqual(len(tasks), 12)
+        self.assertEqual({c['source'] for c in contexts.values()}, {'ECS', 'CLB', 'NAT', 'DMS', 'CLOUD-DNS', 'WAF'})
         self.assertTrue(all(r['complete'] for r in results.values()))
         self.assertTrue(all(r['tenants'][0]['count'] == 0 for r in results.values()))
         progress = json.loads((self.folder/'progress.json').read_text())
-        self.assertEqual(len(progress['tasks']), 10)
+        self.assertEqual(len(progress['tasks']), 12)
         self.assertEqual(set(progress['sources'].values()), {'完成'})
         self.assertNotIn('secret-', json.dumps(progress))
 
@@ -189,10 +202,10 @@ class TenantCollectionTests(unittest.TestCase):
 
     def test_account_global_sources_are_not_repeated_per_region(self):
         self.saved['aliyunTenants']['tenants'][1]['enabled'] = False
-        self.assertEqual(len(self.run_tasks()[0]), 5)
+        self.assertEqual(len(self.run_tasks()[0]), 6)
         self.saved['aliyunTenants']['tenants'][0]['regions'].append('cn-hangzhou')
         tasks, contexts, _, _ = self.run_tasks()
-        self.assertEqual(len(tasks), 8)
+        self.assertEqual(len(tasks), 9)
         self.assertEqual(sum(c['source'] == 'DMS' for c in contexts.values()), 1)
 
     def test_full_entry_collects_both_accounts_but_calls_codeup_only_with_original_key(self):
@@ -213,6 +226,7 @@ class TenantCollectionTests(unittest.TestCase):
             stack.enter_context(patch.object(cloud, 'collect_nat_ak', return_value={}))
             stack.enter_context(patch.object(cloud, 'normalize_nat', side_effect=cloud_result))
             stack.enter_context(patch.object(cloud, 'collect_dms_ak', side_effect=cloud_result))
+            stack.enter_context(patch.object(cloud, 'collect_waf_ak', return_value={'instances': [], 'collectedAt': 'now'}))
             stack.enter_context(patch.object(cloud, 'collect_dns_ak', return_value={'available': True, 'collectedAt': '2026-10-23T00:00:00Z', 'zones': []}))
             stack.enter_context(patch.object(cloud.RpcClient, 'call', return_value={'Success': True, 'Tenant': {'Tid': 10}}))
             stack.enter_context(patch.object(collect, 'jumpserver', return_value={}))

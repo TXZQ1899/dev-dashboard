@@ -13,6 +13,7 @@ import type { PathQuery, RequestEnvironment } from './query.ts';
 /** Names reserved for later-task resolvers. Nothing is registered under them in TASK-01. */
 export const RESERVED_RESOLVER_NAMES = {
   DNS: 'DNSResolver',
+  WAF: 'WafResolver',
   NAT: 'NatResolver',
   CLB: 'ClbResolver',
   NGINX: 'NginxResolver',

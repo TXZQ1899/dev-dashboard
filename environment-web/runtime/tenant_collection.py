@@ -7,6 +7,7 @@ from export_nat import collect as collect_nat, normalize_nat
 from export_dms import collect as collect_dms
 from aliyun_openapi import RpcClient, collect_ecs_ak, collect_clb_ak, collect_nat_ak, collect_dms_ak
 from cloud_dns import collect_dns_ak
+from waf import collect_waf_ak
 from aliyun_tenants import CLOUD_SOURCES, LEGACY_TENANT, select, verify, resource_key, sources_for
 from export_devops import AuthenticationError, ExportError
 
@@ -60,6 +61,8 @@ def scoped_snapshot(snapshot, tenant, source, region):
         'collectedAt': at, 'complete': True, 'count': len(result.get(field, [])),
         'credentialVersion': tenant.get('credentialVersion'), 'scope': 'credential-visible',
     }])
+    if source == 'waf':
+        result['tenants'][0].update(coverage=result.get('coverage'), apiVersion=result.get('apiVersion'), instanceId=result.get('instanceId'), instanceStatus=result.get('instanceStatus'))
     if source == 'clb':
         warnings = [{**warning, **meta, 'region': region} for warning in result.get('warnings', [])]
         result.update(partial=bool(warnings), warnings=warnings)
@@ -119,7 +122,7 @@ def build_tasks(saved, folder, source=None, tenant_id=None):
         if source:
             kinds = [k for k in kinds if k == source]
         for kind in kinds:
-            for region in ([''] if kind in ('dms', 'cloud-dns') else tenant['regions']):
+            for region in ([''] if kind in ('dms', 'cloud-dns', 'waf') else tenant['regions']):
                 key = task_key(tenant['id'], kind, region)
                 contexts[key] = {'tenantId': tenant['id'], 'tenantName': tenant['name'],
                                  'source': kind.upper(), 'region': region,
@@ -131,7 +134,9 @@ def build_tasks(saved, folder, source=None, tenant_id=None):
                         out.mkdir(parents=True, exist_ok=True)
                         if auth['mode'] == 'accesskey':
                             args = (auth['accessKeyId'], auth['accessKeySecret'])
-                            if kind == 'cloud-dns':
+                            if kind == 'waf':
+                                raw = collect_waf_ak(*args, out=out)
+                            elif kind == 'cloud-dns':
                                 raw = collect_dns_ak(*args, out=out)
                             elif kind == 'dms':
                                 tid = tenant.get('dmsTenantId')
@@ -163,6 +168,8 @@ def build_tasks(saved, folder, source=None, tenant_id=None):
                     except Exception as exc:
                         raise tenant_error(exc, tenant, kind, region) from None
                 tasks[key] = run
+    if source == 'waf' and not tasks:
+        raise ExportError('WAF 采集需要启用 AccessKey 租户')
     return tasks, contexts, selected
 
 
@@ -174,6 +181,6 @@ def publish(results, contexts, selected, folder, write, read, replace_all=False)
             for scope in snapshot['tenants']: scope['sourceVersion'] = folder.name
         collected_ids = {context['tenantId'] for context in contexts.values() if context['source'].lower() == source}
         write(path, merge_snapshots(read(path, read(folder/'base'/path.name, {})), slices, source,
-                                   replace_all and source != 'cloud-dns', collected_ids))
+                                   replace_all and source not in ('cloud-dns', 'waf'), collected_ids))
 
 

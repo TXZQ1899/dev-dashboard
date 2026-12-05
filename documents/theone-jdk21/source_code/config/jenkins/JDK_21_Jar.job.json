@@ -1,0 +1,27 @@
+{
+  "concurrentBuildDisabled": true,
+  "definitionClass": "org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition",
+  "executesConfiguredScript": true,
+  "parameters": [
+    {
+      "defaultValue": null,
+      "name": "res_id",
+      "parameterType": "hudson.model.StringParameterDefinition"
+    },
+    {
+      "defaultValue": null,
+      "name": "APP_ID",
+      "parameterType": "hudson.model.StringParameterDefinition"
+    },
+    {
+      "defaultValue": null,
+      "name": "GIT_URL",
+      "parameterType": "hudson.model.StringParameterDefinition"
+    },
+    {
+      "defaultValue": null,
+      "name": "GIT_REF",
+      "parameterType": "hudson.model.StringParameterDefinition"
+    }
+  ]
+}

@@ -14,6 +14,7 @@ const files = {
   repositories: 'repositories.json',
   dns: 'dns-snapshot.json',
   cloudDns: 'cloud-dns-snapshot.json',
+  waf: 'waf-snapshot.json',
   eip: 'eip-snapshot.json',
   nat: 'nat-snapshot.json',
   ecs: 'ecs-snapshot.json',
@@ -29,8 +30,8 @@ for (const [key, file] of Object.entries(files)) {
     sha256[file] = createHash('sha256').update(raw).digest('hex');
     input[key] = JSON.parse(raw);
   } catch (error) {
-    if (key !== 'cloudDns' || error.code !== 'ENOENT') throw error;
-    input[key] = { available: false, zones: [] };
+    if (!['cloudDns', 'waf'].includes(key) || error.code !== 'ENOENT') throw error;
+    input[key] = key === 'waf' ? { available: false, instances: [] } : { available: false, zones: [] };
     sha256[file] = null;
   }
 }

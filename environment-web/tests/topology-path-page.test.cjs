@@ -128,3 +128,57 @@ test('domain chain mode queries the staged API and renders all five layers', () 
     assert.match(source, new RegExp(marker.replace(/[（）+]/g, '\\$&')), `缺少 ${marker}`);
   }
 });
+
+test('request view shows all upstreams and preserves process-backed path candidates', () => {
+  const source = fs.readFileSync(SOURCE, 'utf8');
+  assert.match(source, /nginxUpstreams\.map/);
+  assert.match(source, /候选路径/);
+  assert.match(source, /processEvidenceCount/);
+  assert.match(source, /不能单独证明流量实际经过该端口或应用归属/);
+});
+
+test('request view renders every upstream and favors the PID-backed backend without hiding alternatives', () => {
+  const sandbox = { exports: {}, require(id) {
+    if (id === 'react') return React;
+    if (id === 'react/jsx-runtime') return require(id);
+    if (id === 'lucide-react') return new Proxy({}, { get: () => () => null });
+    if (id === '@/lib/datetime') return { formatBeijingTime: value => value };
+    if (id === '@/lib/topology/request-path-display') return require('../lib/topology/request-path-display.ts');
+    if (id === '@/lib/topology/nginx-proxy-target') return require('../lib/topology/nginx-proxy-target.ts');
+    if (id.includes('button')) return { Button: ({ children }) => React.createElement('button', null, children) };
+    if (id.includes('input')) return { Input: () => null };
+    return {};
+  }};
+  const code = fs.readFileSync(SOURCE, 'utf8') + '\nexport { RequestView };\n';
+  vm.runInNewContext(ts.transpileModule(code, {compilerOptions: {target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText, sandbox);
+  const route = (id, host) => ({id, type:'NGINX_ROUTE', label:id, identity:{assetId:id,domains:[host],uri:'/sys/uaa',target:'http://up'}, attributes:{}});
+  const upstream = name => ({id:'up-'+name,type:'UPSTREAM',label:name,identity:{name},attributes:{}});
+  const makePath = (ip, observed) => {
+    const nodes=[route('r1','front.example'),upstream('fsopuaa'),route('r2','uaa.example'),upstream('uaaserver'),
+      {id:'end-'+ip,type:'ENDPOINT',label:ip+':7009',identity:{ip,port:'7009'},attributes:observed?{runtimePids:[7],runtimeAddresses:['*']}:{},evidence:observed?[{source:'jumpserver',reference:'inspection.appPorts'}]:[]},
+      {id:'app-'+ip,type:'APPLICATION',label:'app-'+ip,identity:{}}];
+    return {nodes,steps:nodes.map(n=>({resolver:'NginxResolver',rule:n.type==='UPSTREAM'?'nginx:upstream':'nginx:route',inputNodeIds:[],outputNodeIds:[n.id],confidence:'INFERRED',warnings:[],evidence:[]})),confidence:'INFERRED',status:'PARTIAL',terminalNodeId:null,warnings:[]};
+  };
+  const resolved = makePath('192.0.2.2',true);
+  const duplicate = { ...resolved, status:'PARTIAL', reason:'no-candidate', nodes:[...resolved.nodes.slice(0,5),{id:'extra-host',type:'HOST'}] };
+  const unmatched = makePath('192.0.2.3',false); unmatched.nodes = unmatched.nodes.slice(0,5); unmatched.reason = 'no-candidate';
+  const request={query:{scheme:'http',host:'front.example',port:80,path:'/sys/uaa'},paths:[makePath('192.0.2.1',false),resolved,duplicate,unmatched],status:'PARTIAL',warnings:[]};
+  const html=renderToStaticMarkup(React.createElement(sandbox.exports.RequestView,{request,topology:{id:'topology-test',generatedAt:'now'}}));
+  assert.match(html,/upstream fsopuaa/); assert.match(html,/upstream uaaserver/);
+  assert.match(html,/192\.0\.2\.1:7009/); assert.match(html,/192\.0\.2\.2:7009/);
+  assert.match(html,/此端点有进程监听证据/); assert.match(html,/此端点无匹配进程监听证据/);
+  assert.match(html,/已隐藏 1 条被完整应用路径覆盖的重复部分路径/);
+  assert.match(html,/192\.0\.2\.3:7009/);
+  assert.match(html,/停止于|候选路径/);
+
+  const direct = makePath('192.0.2.1', false);
+  direct.nodes[0].identity = { ...direct.nodes[0].identity, directive: 'proxy_pass', target: 'http://inner.example' };
+  direct.nodes[1].attributes.recordedBackends = ['80', '443'].map(port => ({
+    host: 'inner.example', port, resolution: 'hostname',
+  }));
+  const directHtml = renderToStaticMarkup(React.createElement(sandbox.exports.RequestView, {
+    request: { ...request, paths: [direct] }, topology: { id: 'topology-test', generatedAt: 'now' },
+  }));
+  assert.match(directHtml, /直接代理目标 <code>http:\/\/inner\.example:80<\/code>/);
+  assert.equal((directHtml.match(/正在读取配置归档/g) ?? []).length, 1);
+});

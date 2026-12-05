@@ -45,6 +45,7 @@ import {
   environmentPresent,
   matchesEnvironmentCombination,
   repositoryCategory,
+  productionVersionTime,
   type Env,
   type App,
 } from '@/lib/inventory';
@@ -142,7 +143,7 @@ function csvCell(value: string): string {
 // 按当前查询/筛选结果导出应用列表。登录状态与进程核实以环境为单位，
 // 因此每个应用固定导出三行（测试/仿真/生产各一行）。
 function exportApplicationsCsv(rows: App[], evidence: ProcessEvidence) {
-  const { envServerVerdicts, latestAppDeploymentTime } = evidence;
+  const { envServerVerdicts } = evidence;
   const header = [
     '应用ID',
     '应用名称',
@@ -157,7 +158,7 @@ function exportApplicationsCsv(rows: App[], evidence: ProcessEvidence) {
     '服务器登录状态',
     '服务器数量',
     '服务器规格',
-    '最近成功 Push In',
+    '生产环境最近发布时间',
     'HTTP 名',
     '端口号',
   ];
@@ -180,7 +181,7 @@ function exportApplicationsCsv(rows: App[], evidence: ProcessEvidence) {
           loginVerdictText(v),
           envCellText(a, e),
           envSpecCellText(a, e, evidence),
-          formatBeijingTime(latestAppDeploymentTime(a, e)) || '无成功记录',
+          productionVersionTime(a) || '未采集或无法识别',
           a.http || '未提供',
           a.port || '未提供',
         ]
@@ -626,7 +627,7 @@ function AppList() {
                     <option value="">不限时间</option><option value="week">一个星期内</option><option value="fortnight">半个月内（15 天）</option><option value="month">一个月内</option><option value="quarter">三个月内</option><option value="half">半年内</option><option value="year">一年内</option><option value="older">超过一年</option>
                   </select>
                 </div>
-                <p>列表默认显示全部环境中最近的部署时间（取 JumpServer 进程启动时间与 webapps 目录更新时间中最新的）；选择环境后显示该环境的时间，以快照时间为基准；没有成功记录不匹配时间条件。</p>
+                <p>筛选使用所选环境的 JumpServer 进程启动时间与 webapps 目录更新时间中最新的时间，以快照时间为基准；与列表中的生产版本时间口径不同。</p>
               </fieldset>
             </div>
             <div className="result-line">
@@ -681,7 +682,7 @@ function AppList() {
                     </TableHead>
                   ))}
                   <TableHead>仓库分类</TableHead>
-                  <TableHead>{publishEnv ? labels[publishEnv] : '全部环境'}最近成功 Push In</TableHead>
+                  <TableHead>生产环境最近发布时间</TableHead>
                   <TableHead>HTTP 名</TableHead>
                   <TableHead>端口号</TableHead>
                 </TableRow>
@@ -813,7 +814,7 @@ function AppList() {
                         );
                       })}
                       <TableCell>{repositoryCategory(a.repository)}</TableCell>
-                      <TableCell>{evidence ? formatBeijingTime(evidence.latestAppDeploymentTime(a,publishEnv || undefined)) || '无成功记录' : '—'}</TableCell>
+                      <TableCell title={a.productionVersion?.code || undefined}>{productionVersionTime(a) || '未采集或无法识别'}</TableCell>
                       <TableCell>
                         <span className="http-name">{a.http || '未提供'}</span>
                       </TableCell>

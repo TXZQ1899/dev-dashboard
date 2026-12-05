@@ -1,0 +1,46 @@
+{
+  "applicationContext-cmdb-comm-dubbo-provider.xml": [
+    {
+      "check": "false",
+      "protocol": "${dubbo.registry.protocol}",
+      "register": "false",
+      "tag": "registry"
+    },
+    {
+      "host": "localhost.localdomain",
+      "port": "${dubbo.protocol.port}",
+      "tag": "protocol"
+    },
+    {
+      "tag": "provider",
+      "timeout": "120000"
+    }
+  ],
+  "spring-config-dubbo-comm-provider.xml": [
+    {
+      "interface": " com.lvmama.prism.common.devops.service.VmService",
+      "ref": "vmServiceImpl",
+      "register": "false",
+      "tag": "service"
+    },
+    {
+      "interface": " com.lvmama.prism.common.devops.service.ApplicationService",
+      "ref": "applicationServiceImpl",
+      "register": "false",
+      "tag": "service"
+    },
+    {
+      "interface": "com.lvmama.prism.common.devops.service.IApiSaltService",
+      "ref": "apiSaltService",
+      "register": "false",
+      "tag": "service",
+      "timeout": "180000"
+    },
+    {
+      "interface": " com.lvmama.prism.common.devops.service.CmdbLogService",
+      "ref": "cmdbLogServiceImpl",
+      "register": "false",
+      "tag": "service"
+    }
+  ]
+}

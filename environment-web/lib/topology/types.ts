@@ -1,6 +1,8 @@
 export type NodeType =
   | 'DOMAIN'
   | 'EIP'
+  | 'WAF'
+  | 'WAF_ORIGIN'
   | 'NAT_GATEWAY'
   | 'DNAT_RULE'
   | 'CLB'
@@ -43,7 +45,8 @@ export type EvidenceSource =
   | 'clb'
   | 'jumpserver'
   | 'repository'
-  | 'kong';
+  | 'kong'
+  | 'waf';
 
 export type Evidence = {
   tenantId?: string;

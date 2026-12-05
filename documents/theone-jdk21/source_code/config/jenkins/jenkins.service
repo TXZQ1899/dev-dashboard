@@ -1,0 +1,20 @@
+[Unit]
+Description=Jenkins controller
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=jenkins
+Group=jenkins
+WorkingDirectory=/var/lib/jenkins
+Environment=JENKINS_HOME=/var/lib/jenkins
+Environment=JAVA_HOME=/opt/jdk-21
+ExecStart=/opt/jdk-21/bin/java -Xmx1024m -Djava.awt.headless=true -jar /opt/jenkins/jenkins-2.580.3.war --httpListenAddress=10.58.9.227 --httpPort=8080
+UMask=0027
+Restart=on-failure
+RestartSec=5s
+SuccessExitStatus=143
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,2 @@
+JAVA21_HOME=/opt/jdk-21
+XMX=512m

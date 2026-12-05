@@ -1,0 +1,24 @@
+[Unit]
+Description=DevOps JDK 21 lab cmdb
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=devops-jdk21-lab
+Group=devops-jdk21-lab
+WorkingDirectory=/opt/devops-jdk21-lab/cmdb
+Environment="JAVA_HOME=/opt/jdk1.7.0_79"
+Environment="CATALINA_HOME=/opt/apache-tomcat-cmdb"
+Environment="CATALINA_BASE=/opt/devops-jdk21-lab/cmdb"
+Environment="CATALINA_TMPDIR=/opt/devops-jdk21-lab/cmdb/temp"
+UMask=0027
+PrivateTmp=true
+NoNewPrivileges=true
+ExecStart=/opt/apache-tomcat-cmdb/bin/catalina.sh run
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

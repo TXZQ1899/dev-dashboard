@@ -145,6 +145,32 @@ class MySQLCatalogTests(unittest.TestCase):
         unit = listing['units'][0]
         return unit, self.store.read(unit_id=unit['id'], presence='all')['instances']
 
+    def test_manual_edits_survive_import_and_update_effective_environment_counts(self):
+        self.ingest(fixture())
+        unit, instances = self.details()
+        instance = next(i for i in instances if i['environment'] == 'SIMULATION')
+        domain, system, now = c.identifier(), c.identifier(), c.utcnow()
+        with self.store.connection() as conn:
+            self.store.insert(conn, 'business_domain', {'id': domain, 'code': domain, 'name': '商旅', 'created_at': now, 'updated_at': now})
+            self.store.insert(conn, 'business_system', {'id': system, 'domain_id': domain, 'code': system, 'name': '人工系统', 'created_at': now, 'updated_at': now})
+        self.store.edit_catalog({'kind': 'unit', 'id': unit['id'], 'name': '人工名称', 'domainId': domain, 'systemId': system})
+        self.store.edit_catalog({'kind': 'instance', 'id': instance['id'], 'environment': 'PRODUCT', 'role': '主节点'})
+        listing = self.store.read(business='travel')
+        self.assertEqual(listing['units'][0]['name'], '人工名称')
+        self.assertEqual(listing['categorySummary']['environments']['PRODUCT']['instances'], 3)
+        product = self.store.read(unit_id=unit['id'], environment='PRODUCT')['instances']
+        moved = next(i for i in product if i['id'] == instance['id'])
+        self.assertEqual((moved['role'], moved['sourceEnvironment']), ('主节点', 'SIMULATION'))
+        self.assertEqual(self.store.read(unit_id=unit['id'], environment='SIMULATION')['instances'], [])
+        self.ingest(fixture(2))
+        current, rows = self.details()
+        self.assertEqual((current['name'], current['domainId'], current['systemId']), ('人工名称', domain, system))
+        moved = next(i for i in rows if i['id'] == instance['id'])
+        self.assertEqual((moved['environment'], moved['role']), ('PRODUCT', '主节点'))
+        self.assertEqual(len(self.sql("SELECT id FROM catalog_change WHERE object_id IN (%s,%s) AND action='MANUAL_EDIT'", (unit['id'], instance['id']))), 2)
+        with self.assertRaises(c.CatalogInputError):
+            self.store.edit_catalog({'kind': 'unit', 'id': unit['id'], 'name': 'x', 'domainId': None, 'systemId': system})
+
     def test_bootstrap_idempotency_and_same_host_multiple_members(self):
         first = self.ingest(fixture())
         second = self.ingest(fixture(), 'copied-version')

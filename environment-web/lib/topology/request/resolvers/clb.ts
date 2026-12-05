@@ -49,7 +49,7 @@ function capEvidence(evidence: Evidence[], warnings: string[]): Evidence[] {
 const clbByIpCache = new WeakMap<GraphIndex, Map<string, TopologyNode[]>>();
 
 /** CLB nodes grouped by normalized IP, built once per GraphIndex. */
-function clbsByIp(index: GraphIndex, ip: string): TopologyNode[] {
+export function clbsByIp(index: GraphIndex, ip: string): TopologyNode[] {
   let byIp = clbByIpCache.get(index);
   if (!byIp) {
     byIp = new Map<string, TopologyNode[]>();

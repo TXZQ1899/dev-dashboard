@@ -182,3 +182,11 @@ test('loaded settings keeps other platform credentials without duplicate Aliyun 
   for (const id of ['cookie-aliyun', 'aliyun-auth-mode', 'aliyun-access-key-id', 'aliyun-access-key-secret', 'codeup-organization-id'])
     assert.ok(!html.includes(`id="${id}"`), `重复入口仍存在：${id}`);
 });
+
+
+test('version history distinguishes WAF domain counts from unavailable data', () => {
+  const { source } = buttonTags();
+  assert.match(source, /wafDomains\?: number \| null/);
+  assert.match(source, /v\.counts\.wafDomains \?\? '未采集'/);
+  assert.match(source, /WAF 域名/);
+});

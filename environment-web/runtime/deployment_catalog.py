@@ -304,7 +304,71 @@ class Catalog:
                         if statement.strip():
                             self.execute(conn, statement)
                     self.execute(conn, 'INSERT INTO catalog_schema_migration VALUES (3,%s,%s)', (checksum, utcnow()))
+                path = Path(__file__).with_name('migrations') / '004_catalog_manual.sql'
+                sql = path.read_text()
+                checksum = hashlib.sha256(sql.encode()).hexdigest()
+                applied = self.execute(conn, 'SELECT checksum FROM catalog_schema_migration WHERE version=4')
+                if applied and applied[0]['checksum'] != checksum:
+                    raise CatalogError('部署目录迁移文件校验失败，请使用追加迁移升级')
+                if not applied:
+                    for statement in sql.split(';'):
+                        if statement.strip():
+                            self.execute(conn, statement)
+                    self.execute(conn, 'INSERT INTO catalog_schema_migration VALUES (4,%s,%s)', (checksum, utcnow()))
             self._migrated = True
+
+    def business_options(self):
+        self.migrate()
+        with self.connection() as conn:
+            return {'domains': self.execute(conn, "SELECT id,name FROM business_domain WHERE management_status='ACTIVE' ORDER BY name,id"),
+                    'systems': self.execute(conn, "SELECT id,domain_id AS domainId,name FROM business_system WHERE management_status='ACTIVE' ORDER BY name,id")}
+
+    def edit_catalog(self, payload):
+        kind = payload.get('kind')
+        item_id = payload.get('id')
+        if kind not in ('unit', 'instance') or not isinstance(item_id, str):
+            raise CatalogInputError('编辑对象无效')
+        try:
+            if str(uuid.UUID(item_id)) != item_id:
+                raise ValueError()
+        except ValueError:
+            raise CatalogInputError('编辑对象 ID 无效') from None
+        self.migrate()
+        with self.connection() as conn, self.database_lock(conn, self.source_key):
+            conn.begin()
+            try:
+                now = utcnow()
+                if kind == 'unit':
+                    name, domain, system = payload.get('name'), payload.get('domainId'), payload.get('systemId')
+                    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 255:
+                        raise CatalogInputError('部署单元名称不能为空且不能超过 255 字')
+                    domain, system = domain or None, system or None
+                    if domain is not None and (not isinstance(domain, str) or not self.execute(conn, "SELECT id FROM business_domain WHERE id=%s AND management_status='ACTIVE'", (domain,))):
+                        raise CatalogInputError('业务领域无效')
+                    if system is not None and (not isinstance(system, str) or not domain or not self.execute(conn, "SELECT id FROM business_system WHERE id=%s AND domain_id=%s AND management_status='ACTIVE'", (system, domain))):
+                        raise CatalogInputError('业务系统不属于所选领域')
+                    rows = self.execute(conn, 'SELECT u.name,u.name_policy,u.system_id,COALESCE(bs.domain_id,m.domain_id) AS domain_id FROM deployment_unit u LEFT JOIN business_system bs ON bs.id=u.system_id LEFT JOIN catalog_unit_manual m ON m.unit_id=u.id WHERE u.id=%s FOR UPDATE', (item_id,))
+                    if not rows: raise CatalogInputError('部署单元不存在')
+                    before = rows[0]
+                    self.execute(conn, "UPDATE deployment_unit SET name=%s,name_policy='MANUAL',system_id=%s,revision=revision+1,updated_at=%s WHERE id=%s", (name.strip(), system, now, item_id))
+                    self.execute(conn, 'INSERT INTO catalog_unit_manual (unit_id,domain_id) VALUES (%s,%s) ON DUPLICATE KEY UPDATE domain_id=VALUES(domain_id)', (item_id, domain))
+                    after = {'name': name.strip(), 'namePolicy': 'MANUAL', 'domainId': domain, 'systemId': system}
+                else:
+                    environment, role = payload.get('environment'), payload.get('role')
+                    if environment not in SUPPORTED_ENVIRONMENTS or not isinstance(role, str) or len(role.strip()) > 255:
+                        raise CatalogInputError('环境或角色无效')
+                    rows = self.execute(conn, 'SELECT e.environment AS source_environment,m.environment,m.role FROM deployment_instance i JOIN deployment_unit_environment e ON e.id=i.unit_environment_id LEFT JOIN catalog_instance_manual m ON m.instance_id=i.id WHERE i.id=%s FOR UPDATE', (item_id,))
+                    if not rows: raise CatalogInputError('部署实例不存在')
+                    before = rows[0]
+                    self.execute(conn, 'INSERT INTO catalog_instance_manual (instance_id,environment,role) VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE environment=VALUES(environment),role=VALUES(role)', (item_id, environment, role.strip() or None))
+                    after = {'environment': environment, 'role': role.strip() or None}
+                self.insert(conn, 'catalog_change', {'id': identifier(), 'change_batch_id': identifier(), 'object_type': kind.upper(), 'object_id': item_id, 'action': 'MANUAL_EDIT', 'before_json': encode(before), 'after_json': encode(after), 'actor_type': 'USER', 'changed_at': now, 'reason': '部署目录人工编辑'})
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        self.clear_category_cache()
+        return {'ok': True}
 
     def save_jvm_adjustment(self, payload):
         """Save a manual JVM parameter adjustment record for audit history."""
@@ -640,7 +704,7 @@ class Catalog:
             head = self.head(conn)
             if not head:
                 raise CatalogError('部署单元目录尚未导入')
-            rows = self.execute(conn, "SELECT s.native_key_json,bd.name AS domain_name FROM deployment_unit_source s JOIN deployment_unit u ON u.id=s.unit_id LEFT JOIN business_system bs ON bs.id=u.system_id LEFT JOIN business_domain bd ON bd.id=bs.domain_id WHERE s.source_instance_key=%s AND s.object_kind='DEVOPS_APPLICATION' AND u.unit_type='APPLICATION'", (self.source_key,))
+            rows = self.execute(conn, "SELECT s.native_key_json,bd.name AS domain_name FROM deployment_unit_source s JOIN deployment_unit u ON u.id=s.unit_id LEFT JOIN business_system bs ON bs.id=u.system_id LEFT JOIN catalog_unit_manual um ON um.unit_id=u.id LEFT JOIN business_domain bd ON bd.id=COALESCE(bs.domain_id,um.domain_id) WHERE s.source_instance_key=%s AND s.object_kind='DEVOPS_APPLICATION' AND u.unit_type='APPLICATION'", (self.source_key,))
             return {'snapshotSha256': head['snapshot_sha256'], 'applications': [
                 {'appId': text(decode(row['native_key_json'], {}).get('appId')), 'domainName': row['domain_name']}
                 for row in rows if decode(row['native_key_json'], {}).get('appId') is not None]}
@@ -656,14 +720,15 @@ class Catalog:
             head = self.head(conn)
             if not head:
                 raise CatalogError('部署单元目录尚未导入')
-            rows = self.execute(conn, """SELECT DISTINCT i.primary_ip AS ip, e.environment,
+            rows = self.execute(conn, """SELECT DISTINCT i.primary_ip AS ip, COALESCE(im.environment,e.environment) AS environment,
                 bd.name AS domain_name, u.unit_type, s.native_key_json, s.object_kind
                 FROM deployment_instance i
                 JOIN deployment_unit_environment e ON e.id=i.unit_environment_id
+                LEFT JOIN catalog_instance_manual im ON im.instance_id=i.id
                 JOIN deployment_unit u ON u.id=e.unit_id
                 JOIN deployment_unit_source s ON s.unit_id=u.id
                 LEFT JOIN business_system bs ON bs.id=u.system_id
-                LEFT JOIN business_domain bd ON bd.id=bs.domain_id
+                LEFT JOIN catalog_unit_manual um ON um.unit_id=u.id LEFT JOIN business_domain bd ON bd.id=COALESCE(bs.domain_id,um.domain_id)
                 WHERE i.presence_status='PRESENT' AND s.presence_status='PRESENT'
                   AND i.instance_kind<>'MANAGED_SERVICE' AND i.primary_ip IS NOT NULL
                   AND i.primary_ip<>'' AND s.source_instance_key IN (""" +
@@ -721,10 +786,10 @@ class Catalog:
             unit = self.execute(conn, 'SELECT u.id,u.name,u.unit_type,s.native_key_json FROM deployment_unit u JOIN deployment_unit_source s ON s.unit_id=u.id WHERE u.id=%s AND s.source_instance_key IN (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (unit_id, self.source_key, self.source_key + ':zookeeper', self.source_key + ':nacos', self.source_key + ':nginx', self.source_key + ':kong', self.source_key + ':redis', self.source_key + ':elasticsearch', self.source_key + ':rabbitmq', self.source_key + ':canal', self.source_key + ':kafka', self.source_key + ':mongodb', self.source_key + ':postgresql', self.source_key + ':jenkins', self.source_key + ':mysql', self.source_key + ':mysql-process'))
             if not unit:
                 raise CatalogInputError('部署单元不存在')
-            sql = 'SELECT i.*,e.environment,o.source_attributes_json AS attributes,r.source_version AS observation_version FROM deployment_instance i JOIN deployment_unit_environment e ON e.id=i.unit_environment_id LEFT JOIN catalog_observation o ON o.id=i.current_observation_id LEFT JOIN catalog_import_run r ON r.id=o.import_run_id WHERE e.unit_id=%s'
+            sql = 'SELECT i.*,e.environment AS source_environment,COALESCE(m.environment,e.environment) AS environment,m.role AS manual_role,o.source_attributes_json AS attributes,r.source_version AS observation_version FROM deployment_instance i JOIN deployment_unit_environment e ON e.id=i.unit_environment_id LEFT JOIN catalog_instance_manual m ON m.instance_id=i.id LEFT JOIN catalog_observation o ON o.id=i.current_observation_id LEFT JOIN catalog_import_run r ON r.id=o.import_run_id WHERE e.unit_id=%s'
             args = [unit_id]
             if environment:
-                sql += ' AND e.environment=%s'
+                sql += ' AND COALESCE(m.environment,e.environment)=%s'
                 args.append(environment)
             if presence == 'present':
                 sql += " AND i.presence_status='PRESENT'"
@@ -732,12 +797,12 @@ class Catalog:
             return {'source': source, 'unitName': unit[0]['name'], 'unitType': unit[0]['unit_type'], 'appId': decode(unit[0]['native_key_json'], {}).get('appId'), 'instances': [{'id': r['id'], 'environment': r['environment'],
                 'ip': r['primary_ip'], 'port': r['declared_port_raw'], 'identityQuality': r['identity_quality'],
                 'presenceStatus': r['presence_status'], 'managementStatus': r['management_status'],
-                'lastSeenAt': iso(r['last_seen_at']), 'observationVersion': r['observation_version'], 'attributes': decode(r['attributes'], {})} for r in rows]}
+                'lastSeenAt': iso(r['last_seen_at']), 'sourceEnvironment': r['source_environment'], 'role': r['manual_role'], 'observationVersion': r['observation_version'], 'attributes': decode(r['attributes'], {})} for r in rows]}
         where, args = 's.source_instance_key IN (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', [self.source_key, self.source_key + ':zookeeper', self.source_key + ':nacos', self.source_key + ':nginx', self.source_key + ':kong', self.source_key + ':redis', self.source_key + ':elasticsearch', self.source_key + ':rabbitmq', self.source_key + ':canal', self.source_key + ':kafka', self.source_key + ':mongodb', self.source_key + ':postgresql', self.source_key + ':jenkins', self.source_key + ':mysql', self.source_key + ':mysql-process']
         if presence == 'present':
             where += " AND s.presence_status='PRESENT'"
         category_expr = "CASE WHEN u.unit_type='APPLICATION' THEN 'APPLICATION' ELSE COALESCE(NULLIF(u.technology_code,''), u.unit_type) END"
-        base = ' FROM deployment_unit u JOIN deployment_unit_source s ON s.unit_id=u.id LEFT JOIN business_system bs ON bs.id=u.system_id LEFT JOIN business_domain bd ON bd.id=bs.domain_id '
+        base = ' FROM deployment_unit u JOIN deployment_unit_source s ON s.unit_id=u.id LEFT JOIN business_system bs ON bs.id=u.system_id LEFT JOIN catalog_unit_manual um ON um.unit_id=u.id LEFT JOIN business_domain bd ON bd.id=COALESCE(bs.domain_id,um.domain_id) '
         if business == 'other':
             where += " AND (bd.name IS NULL OR bd.name='' OR bd.name='未分类')"
         elif business == 'travel':
@@ -755,17 +820,23 @@ class Catalog:
         total = self.execute(conn, 'SELECT COUNT(*) AS n' + base + 'WHERE ' + where, tuple(args))[0]['n']
         pages = max(1, (total + page_size - 1) // page_size)
         page = min(page, pages)
-        rows = self.execute(conn, 'SELECT u.*,s.presence_status AS source_presence,s.native_key_json,o.source_attributes_json AS attributes,bs.name AS system_name,bd.name AS domain_name' + base +
+        rows = self.execute(conn, 'SELECT u.*,s.presence_status AS source_presence,s.native_key_json,o.source_attributes_json AS attributes,bs.name AS system_name,bd.name AS domain_name,bd.id AS domain_id' + base +
             'LEFT JOIN catalog_observation o ON o.id=s.latest_observation_id WHERE ' + where +
             ' ORDER BY u.name,u.id LIMIT %s OFFSET %s', (*args, page_size, (page - 1) * page_size))
         units = []
         for row in rows:
             attrs = decode(row['attributes'], {})
-            environments = self.execute(conn, "SELECT e.*,o.source_attributes_json AS attributes,COUNT(CASE WHEN i.presence_status='PRESENT' THEN i.id END) AS instance_count,COUNT(DISTINCT CASE WHEN i.presence_status='PRESENT' AND i.instance_kind<>'MANAGED_SERVICE' THEN NULLIF(i.primary_ip,'') END)+COUNT(DISTINCT CASE WHEN i.presence_status='PRESENT' AND i.instance_kind='MANAGED_SERVICE' THEN i.id END) AS server_count FROM deployment_unit_environment e LEFT JOIN deployment_instance i ON i.unit_environment_id=e.id LEFT JOIN catalog_observation o ON o.id=e.current_observation_id WHERE e.unit_id=%s GROUP BY e.id,o.source_attributes_json ORDER BY e.environment", (row['id'],))
+            environments = self.execute(conn, "SELECT e.*,o.source_attributes_json AS attributes FROM deployment_unit_environment e LEFT JOIN catalog_observation o ON o.id=e.current_observation_id WHERE e.unit_id=%s", (row['id'],))
+            counts = self.execute(conn, "SELECT COALESCE(m.environment,e.environment) AS environment,COUNT(*) AS instance_count,COUNT(DISTINCT CASE WHEN i.instance_kind<>'MANAGED_SERVICE' THEN NULLIF(i.primary_ip,'') END)+COUNT(DISTINCT CASE WHEN i.instance_kind='MANAGED_SERVICE' THEN i.id END) AS server_count FROM deployment_instance i JOIN deployment_unit_environment e ON e.id=i.unit_environment_id LEFT JOIN catalog_instance_manual m ON m.instance_id=i.id WHERE e.unit_id=%s AND i.presence_status='PRESENT' GROUP BY COALESCE(m.environment,e.environment)", (row['id'],))
+            count_map = {c['environment']: c for c in counts}
+            for e in environments:
+                e.update(count_map.pop(e['environment'], {'instance_count': 0, 'server_count': 0}))
+            for env, count in count_map.items():
+                environments.append({'environment': env, 'configuration_state': 'UNKNOWN', 'coverage_state': 'UNKNOWN', 'attributes': None, **count})
             units.append({'id': row['id'], 'code': row['code'], 'name': row['name'], 'unitType': row['unit_type'],
                 'appId': decode(row['native_key_json']).get('appId'), 'appType': attrs.get('appType') or row['technology_code'],
                 'groupingState': attrs.get('groupingState'),
-                'repository': attrs.get('repository'), 'systemName': row['system_name'], 'domainName': row['domain_name'],
+                'repository': attrs.get('repository'), 'systemId': row['system_id'], 'domainId': row['domain_id'], 'systemName': row['system_name'], 'domainName': row['domain_name'],
                 'managementStatus': row['management_status'], 'sourcePresence': row['source_presence'],
                 'environments': [{'environment': e['environment'], 'configurationState': e['configuration_state'],
                     'coverageState': e['coverage_state'], 'instanceCount': e['instance_count'], 'serverCount': e['server_count'],
@@ -773,8 +844,8 @@ class Catalog:
         summary = self.execute(conn, "SELECT COUNT(*) AS units,SUM(presence_status='PRESENT') AS present_units FROM deployment_unit_source WHERE source_instance_key IN (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (self.source_key, self.source_key + ':zookeeper', self.source_key + ':nacos', self.source_key + ':nginx', self.source_key + ':kong', self.source_key + ':redis', self.source_key + ':elasticsearch', self.source_key + ':rabbitmq', self.source_key + ':canal', self.source_key + ':kafka', self.source_key + ':mongodb', self.source_key + ':postgresql', self.source_key + ':jenkins', self.source_key + ':mysql', self.source_key + ':mysql-process'))[0]
         instance_count = self.execute(conn, "SELECT COUNT(*) AS n FROM deployment_instance i JOIN deployment_unit_environment e ON e.id=i.unit_environment_id JOIN deployment_unit_source s ON s.unit_id=e.unit_id WHERE s.source_instance_key IN (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) AND i.presence_status='PRESENT'", (self.source_key, self.source_key + ':zookeeper', self.source_key + ':nacos', self.source_key + ':nginx', self.source_key + ':kong', self.source_key + ':redis', self.source_key + ':elasticsearch', self.source_key + ':rabbitmq', self.source_key + ':canal', self.source_key + ':kafka', self.source_key + ':mongodb', self.source_key + ':postgresql', self.source_key + ':jenkins', self.source_key + ':mysql', self.source_key + ':mysql-process'))[0]['n']
         # Aggregate before pagination; managed services count once without claiming a physical host.
-        env_rows = self.execute(conn, "SELECT e.environment,COUNT(DISTINCT i.id) AS instances,COUNT(DISTINCT CASE WHEN i.instance_kind<>'MANAGED_SERVICE' THEN NULLIF(i.primary_ip,'') END)+COUNT(DISTINCT CASE WHEN i.instance_kind='MANAGED_SERVICE' THEN i.id END) AS servers" + base +
-            "JOIN deployment_unit_environment e ON e.unit_id=u.id LEFT JOIN deployment_instance i ON i.unit_environment_id=e.id AND i.presence_status='PRESENT' WHERE " + where + ' GROUP BY e.environment', tuple(args))
+        env_rows = self.execute(conn, "SELECT COALESCE(im.environment,e.environment) AS environment,COUNT(DISTINCT i.id) AS instances,COUNT(DISTINCT CASE WHEN i.instance_kind<>'MANAGED_SERVICE' THEN NULLIF(i.primary_ip,'') END)+COUNT(DISTINCT CASE WHEN i.instance_kind='MANAGED_SERVICE' THEN i.id END) AS servers" + base +
+            "JOIN deployment_unit_environment e ON e.unit_id=u.id JOIN deployment_instance i ON i.unit_environment_id=e.id AND i.presence_status='PRESENT' LEFT JOIN catalog_instance_manual im ON im.instance_id=i.id WHERE " + where + ' GROUP BY COALESCE(im.environment,e.environment)', tuple(args))
         category_summary = {'units': total, 'environments': {r['environment']: {'instances': r['instances'], 'servers': r['servers']} for r in env_rows}}
         return {'source': source, 'units': units, 'pagination': {'page': page, 'pageSize': page_size, 'total': total, 'totalPages': pages},
                 'summary': {'units': summary['units'], 'presentUnits': int(summary['present_units'] or 0), 'instances': instance_count},

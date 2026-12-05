@@ -99,6 +99,55 @@ def deploy_failure_status(deploy):
     return f"步骤：{step} 状态：{deploy.get('status')}，无时间"
 
 
+def collect_production_version(client, app_id):
+    seen, online = set(), []
+    page, expected = 1, None
+    while True:
+        obj = client.get('/theone-web/ops/app/version/list', {
+            'search.appId_eq': app_id, 'page.size': 80, 'page.pn': page,
+        })
+        if not isinstance(obj, dict) or not isinstance(obj.get('content'), list):
+            raise ExportError('应用版本列表缺少 content 数组')
+        total = obj.get('totalElements')
+        if type(total) is not int or total < 0:
+            raise ExportError('应用版本列表缺少有效 totalElements，无法确认分页完整')
+        if expected is None:
+            expected = total
+        elif total != expected:
+            raise ExportError('采集期间应用版本总数变化，请重试')
+
+        rows = obj['content']
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get('appId')) != str(app_id):
+                raise ExportError('版本列表返回了无法归属到该应用的记录')
+            version_id = str(row.get('id') or '')
+            if not version_id.isdecimal() or version_id in seen:
+                raise ExportError('应用版本列表返回了无效或重复的版本 ID')
+            seen.add(version_id)
+            flag = row.get('isOnline')
+            if flag is None or flag is False or (type(flag) is int and flag == 0):
+                continue
+            if not (flag is True or (type(flag) is int and flag == 1)):
+                raise ExportError('应用版本列表返回了无法识别的 isOnline 值')
+            code, stamp = row.get('appVersionCode'), row.get('createTime')
+            if not isinstance(code, str) or not code.strip() or type(stamp) is not int or stamp <= 0:
+                raise ExportError('线上版本缺少有效版本号或创建时间')
+            online.append({'status': 'found', 'code': code, 'id': version_id, 'createTime': stamp})
+
+        if len(seen) == expected:
+            break
+        if not rows or len(seen) > expected:
+            raise ExportError('应用版本列表分页条数与 totalElements 不一致')
+        page += 1
+
+    if not online:
+        return {'status': 'not_found', 'code': '', 'id': '', 'createTime': None}
+    latest = max(online, key=lambda row: row['createTime'])
+    if sum(row['createTime'] == latest['createTime'] for row in online) > 1:
+        raise ExportError('多个线上版本拥有相同的最新创建时间，无法唯一确定版本')
+    return latest
+
+
 def collect_application(app, cookie, delay=.1):
     client = RuntimeClient(DEVOPS, cookie, timeout=25, delay=delay)
     ar = app_row(app, DEVOPS)
@@ -113,6 +162,10 @@ def collect_application(app, cookie, delay=.1):
             obj = {**obj, 'deployList': unique_records(obj['deployList'])}
         records = environment_rows(ar, env, obj)
         deployments = obj['deployList'] if obj else []
+        if env == 'PRODUCT':
+            result['productionVersion'] = collect_production_version(client, app['id']) if deployments else {
+                'status': 'no_deployment', 'code': '', 'id': '', 'createTime': None,
+            }
         for index, record in enumerate(records):
             row = {'ip': record.get('服务器IP', ''), 'deploy': str(record.get('部署ID', '')),
                    'config': str(record.get('配置ID', '')), 'status': record['状态'], 'error': '',
@@ -184,7 +237,7 @@ def collect_devops(folder, workers=4, app_id=None):
         target = checkpoints / f'{app["id"]}.json'
         if target.exists():
             existing = json.loads(target.read_text())
-            if existing.get('complete'):
+            if existing.get('complete') and isinstance(existing.get('productionVersion'), dict):
                 return existing
         result = collect_application(app, cookie)
         result['complete'] = True

@@ -9,6 +9,7 @@ import { exploreDomainChain } from '../lib/topology/domain-chain.ts';
 import { findNginxLocations } from '../lib/topology/nginx-location.ts';
 import { createDefaultResolverRegistry, resolveRequestPathWithIndex } from '../lib/topology/request/index.ts';
 import { KONG_GATEWAYS, KongResolver, kongEnvironmentWarnings, loadKongData, matchesKongGateway } from '../lib/topology/request/kong.ts';
+import { confirmedPrivateDnsAnswers } from '../lib/topology/request/private-dns.ts';
 
 // stdout is a pipe whenever this script is driven by the runtime service or any
 // other program. console.log is fire-and-forget and process.exit() then drops
@@ -106,6 +107,27 @@ async function readGraphIndex(file) {
   }
 }
 
+async function readPrivateDns(file) {
+  const folder = path.dirname(path.resolve(file));
+  const parent = path.dirname(folder);
+  if (path.basename(parent) !== 'topology' || !/^topology-[A-Za-z0-9-]+$/.test(path.basename(folder))) return {};
+  let confirmations;
+  try {
+    confirmations = JSON.parse(await readFile(path.join(folder, 'private-dns-confirmations.json'), 'utf8'));
+  } catch (error) {
+    return error.code === 'ENOENT' ? {} : { warning: 'Could not read PrivateZone DNS confirmations for this topology.' };
+  }
+  try {
+    const { sourceVersion } = JSON.parse(await readFile(path.join(folder, 'version.json'), 'utf8'));
+    if (typeof sourceVersion !== 'string' || !/^[A-Za-z0-9-]+$/.test(sourceVersion)) throw new Error('Invalid source version');
+    const source = path.join(path.dirname(parent), 'versions', sourceVersion, 'cloud-dns-snapshot.json');
+    const cloud = JSON.parse(await readFile(source, 'utf8'));
+    return { answers: confirmedPrivateDnsAnswers(cloud, confirmations) };
+  } catch {
+    return { warning: 'Could not validate PrivateZone DNS confirmations against this topology’s source snapshot.' };
+  }
+}
+
 async function main(argv = process.argv.slice(2), emit = out, graphIndex = readGraphIndex) {
   const { positional, options } = parseArgs(argv);
   if (options.help) {
@@ -144,17 +166,20 @@ async function main(argv = process.argv.slice(2), emit = out, graphIndex = readG
         maxDepth: Number.isFinite(options.maxDepth) ? options.maxDepth : undefined,
         maxPaths: Number.isFinite(options.maxPaths) ? options.maxPaths : undefined,
       };
-      trace = resolveRequestPathWithIndex(index, query, { ...resolveOptions, registry: createDefaultResolverRegistry() });
+      const privateDns = await readPrivateDns(file);
+      const registry = createDefaultResolverRegistry(privateDns.answers);
+      trace = resolveRequestPathWithIndex(index, query, { ...resolveOptions, registry });
       const observations = (await Promise.all(KONG_GATEWAYS.filter(gateway => gateway.environment === options.env).map(gateway => {
         const queries = trace.paths.filter(p => p.nodes.some(node => matchesKongGateway(node, gateway))).map(p => p.effectiveRequest);
         return loadKongData(gateway, queries);
       }))).filter(Boolean);
       if (observations.length) {
-        trace = resolveRequestPathWithIndex(index, query, { ...resolveOptions, registry: createDefaultResolverRegistry().register(new KongResolver(observations)) });
+        trace = resolveRequestPathWithIndex(index, query, { ...resolveOptions, registry: registry.register(new KongResolver(observations)) });
         for (const observation of observations) {
           if (observation.error) trace.warnings.push(`Kong Admin ${observation.gateway.ip}:${observation.gateway.adminPort} unavailable or incomplete: ${observation.error}`);
         }
       }
+      if (privateDns.warning) trace.warnings.push(privateDns.warning);
       trace.warnings.push(...kongEnvironmentWarnings(trace.paths, options.env || null));
     } catch (error) {
       throw usage(`Invalid request query "${query}": ${error.message}`);

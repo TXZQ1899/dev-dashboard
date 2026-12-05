@@ -1,0 +1,45 @@
+{
+  "applicationContext-theone-comm-dubbo-provider.xml": [
+    {
+      "check": "false",
+      "protocol": "${dubbo.registry.protocol}",
+      "register": "false",
+      "tag": "registry"
+    },
+    {
+      "port": "${dubbo.protocol.port}",
+      "tag": "protocol"
+    },
+    {
+      "tag": "provider",
+      "timeout": "120000"
+    }
+  ],
+  "applicationContext-theone-remote-dubbo.xml": [
+    {
+      "id": "vmClientService",
+      "interface": "com.lvmama.prism.common.devops.service.VmService",
+      "tag": "reference",
+      "url": "dubbo://127.0.0.1:28082"
+    },
+    {
+      "id": "applicationClientService",
+      "interface": "com.lvmama.prism.common.devops.service.ApplicationService",
+      "tag": "reference",
+      "url": "dubbo://127.0.0.1:28082"
+    },
+    {
+      "id": "apiSaltService",
+      "interface": "com.lvmama.prism.common.devops.service.IApiSaltService",
+      "tag": "reference",
+      "timeout": "600000",
+      "url": "dubbo://127.0.0.1:28082"
+    },
+    {
+      "id": "cmdbLogService",
+      "interface": "com.lvmama.prism.common.devops.service.CmdbLogService",
+      "tag": "reference",
+      "url": "dubbo://127.0.0.1:28082"
+    }
+  ]
+}

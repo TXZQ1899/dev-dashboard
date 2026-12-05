@@ -1,0 +1,18 @@
+[Unit]
+Description=TheOne phoenix-order JDK21 TEST
+After=network-online.target
+
+[Service]
+Type=simple
+User=phoenixorder
+Group=phoenixorder
+WorkingDirectory=/var/lib/phoenix-order-jdk21-test
+EnvironmentFile=/opt/theone-test/phoenix-order-jdk21/runtime.env
+ExecStart=/opt/jdk-21/bin/java -Dfile.encoding=UTF-8 -Duser.home=/var/lib/phoenix-order-jdk21-test -Dloader.path=/opt/theone-test/phoenix-order-jdk21/phoenix-order-test-compat.jar -cp /opt/theone-test/phoenix-order-jdk21/current/phoenix-order-web-exec.jar org.springframework.boot.loader.launch.PropertiesLauncher
+SuccessExitStatus=143
+TimeoutStopSec=45
+PrivateTmp=true
+NoNewPrivileges=true
+UMask=0027
+StandardOutput=journal
+StandardError=journal

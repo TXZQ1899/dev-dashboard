@@ -644,6 +644,7 @@ test('registry: default registry registers DNS → NAT → CLB → NGINX → DEP
   const registry = createDefaultResolverRegistry();
   assert.deepEqual(registry.list().map(r => r.name), [
     RESERVED_RESOLVER_NAMES.DNS,
+    RESERVED_RESOLVER_NAMES.WAF,
     RESERVED_RESOLVER_NAMES.NAT,
     RESERVED_RESOLVER_NAMES.CLB,
     RESERVED_RESOLVER_NAMES.NGINX,

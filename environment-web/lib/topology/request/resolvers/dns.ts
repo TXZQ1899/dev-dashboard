@@ -15,6 +15,7 @@
  */
 import type { Confidence, Evidence, TopologyNode } from '../../types.ts';
 import { resolveNodes } from '../../path-explorer.ts';
+import { clbsByIp } from './clb.ts';
 import {
   RESERVED_RESOLVER_NAMES,
   type PathResolver,
@@ -87,6 +88,22 @@ export class DnsResolver implements PathResolver {
         warnings: current
           ? [`DNS records for ${domainLabel(current)} are paused; resolution does not continue from them.`]
           : [],
+      };
+    }
+    const privateIp = current.attributes.privateDns;
+    if (current.id.startsWith('nginx-private-dns:') && typeof privateIp === 'string') {
+      const account = current.evidence.find(item => item.accountId)?.accountId;
+      const clbs = clbsByIp(context.index, privateIp);
+      const candidates = (clbs.length ? clbs : context.index.lookup.host.get(privateIp) ?? [])
+        .filter(node => node.status !== 'paused' && (!account || !node.identity.accountId || node.identity.accountId === account));
+      return {
+        rule: 'dns:private-record',
+        moves: candidates.map(node => ({ node })),
+        confidence: candidates.length > 1 ? 'AMBIGUOUS' : candidates.length ? 'INFERRED' : 'UNKNOWN',
+        evidence: current.evidence,
+        warnings: candidates.length === 0
+          ? [`Confirmed PrivateZone address ${privateIp} has no matching destination in this topology.`]
+          : [`Using the observed source Nginx DNS answer for ${domainLabel(current)}: ${privateIp}.`],
       };
     }
     const moves: ResolutionMove[] = [];

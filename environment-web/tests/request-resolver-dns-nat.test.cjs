@@ -454,6 +454,7 @@ test('registry: default registry registers DNS before NAT under the reserved nam
   const registry = createDefaultResolverRegistry();
   assert.deepEqual(registry.list().map(resolver => resolver.name), [
     RESERVED_RESOLVER_NAMES.DNS,
+    RESERVED_RESOLVER_NAMES.WAF,
     RESERVED_RESOLVER_NAMES.NAT,
     RESERVED_RESOLVER_NAMES.CLB,
     RESERVED_RESOLVER_NAMES.NGINX,
@@ -462,6 +463,7 @@ test('registry: default registry registers DNS before NAT under the reserved nam
   ]);
   assert.deepEqual(registry.list().map(resolver => resolver.name), [
     'DNSResolver',
+    'WafResolver',
     'NatResolver',
     'ClbResolver',
     'NginxResolver',

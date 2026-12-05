@@ -6,6 +6,7 @@ export type SnapshotInput = {
   repositories: unknown;
   dns: unknown;
   cloudDns?: unknown;
+  waf?: unknown;
   eip: unknown;
   nat: unknown;
   ecs: unknown;

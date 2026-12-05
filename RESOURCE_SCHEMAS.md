@@ -64,8 +64,11 @@
 | `port` | `string` | 是 | 应用端口；空字符串表示未提供 |
 | `repository` | `string` | 是 | DevOps 记录的仓库地址 |
 | `branch` | `string` | 是 | 应用默认/声明分支 |
+| `productionVersion` | `object?` | 条件 | 新采集的生产版本列表结果，旧快照可能缺失；见下文 |
 | `envs` | `Record<'TEST' \| 'SIMULATION' \| 'PRODUCT', Deployment[]>` | 是 | 三环境部署记录 |
 | `capturedAt` | `string` | 是 | 该应用采集时间 |
+
+`productionVersion` 为应用级结果，不逐实例复制。存在生产部署实例时，按应用 ID 分页读取 DevOps 的 `/theone-web/ops/app/version/list`，在 `isOnline` 为 `true` 或 `1` 的记录中按 `createTime` 选最新版本。`status` 为 `found`、`not_found`（列表中没有线上标记）或 `no_deployment`（没有生产实例，未查询）。`code` 取自 `appVersionCode`，`id` 为版本记录 ID（字符串），`createTime` 为来源毫秒时间戳。未找到时分别为空字符串、空字符串和 null。该结果仅表示 DevOps 版本列表中的最新线上标记。查询失败、无法确认完整分页或无法唯一确定最新版本时采集失败。缺少该字段的旧检查点会重新采集。
 
 ### `Deployment`
 
@@ -1288,6 +1291,9 @@ Route 建议保留：
 - Nginx host / asset
 - configurationVersion
 - file（兼容旧拓扑）及 files（同一路由对应的所有已采集配置文件路径；缺失时为空）
+- `attributes.recordedBackends`（可选）保留该路由自身采集到的后端。请求查询按实际命中的路由取后端；旧图的同名直连主机端口可用该路由的字面量 `proxy_pass` 校验。命名 upstream 的成员端口保留配置口径，无法区分的端口保留歧义。
+
+请求链路可在数据卷的 `topology/<拓扑版本>/private-dns-confirmations.json` 使用来源主机级 DNS 查验结果。每条包含 `sourceAssetId`、`hostname`、`zoneId`、`ip` 和 `observedAt`。命中的 Nginx 路由必须属于该资产，且该拓扑来源版本必须保留唯一匹配的启用 PrivateZone A/AAAA 记录。符合条件的内部查询优先使用已观察到的地址，保留快照和查询时间，目的资源关联为推断。此记录仅用于该版本的请求链路；入口 DNS 和通用拓扑边仍使用公网视图。
 
 ## 10.14 Repository
 
@@ -1557,6 +1563,7 @@ properties 文件中的 `nacos.config.ext-config[n].data-id` 等索引扩展项�
 
 ### 创建与更新约定
 
+- 单元名称和业务领域 / 系统可人工编辑；名称改为 `MANUAL` 后不随 DevOps 覆盖，领域允许不指定系统。实例的环境与角色以 `catalog_instance_manual` 单独保存，目录查询和汇总使用人工环境，原始环境、来源绑定和观察不变；人工角色不代表运行时角色观察。人工编辑记录在 `catalog_change`，再次导入按原来源身份匹配。应用实例的人工环境与来源环境不一致时，暂不允许执行该单元的环境巡检或 DevOps JVM 配置调整。业务分类从已有领域和系统选择，不在编辑时新建。
 - 应用 ID 在来源命名空间内绑定部署单元 UUID；后续没有应用 ID 的中间件可使用其他来源种类。
 - 实例在单元 + 环境内按已绑定 deploy/IP/端口匹配；唯一 deploy/IP 可延续端口变化；新旧均为唯一成员的 deploy 可延续 IP 变化。多旧成员无法唯一定位时保留 `AMBIGUOUS`。实例连续性为 `INFERRED`，直接应用绑定为 `EXACT`。
 - 无环境配置、无部署实例只生成环境记录。空数组、缺环境字段为 `UNKNOWN`；缺 IP、非法 IP、冲突成员只保留待解析观察。未知协议、规格、主机归属保持空。
@@ -1794,3 +1801,27 @@ API 监测优先展示激活版本的可用 Nginx 导出；缺失或损坏时使
 ### 环境巡检历史
 
 `GET /api/catalog/environment-check?history=1&unitId=<部署单元>&environment=<正式环境>&before=<可选任务ID>` 按相同单元和环境倒序读取数据卷 `checks/<任务ID>/environment-job.json`，每页最多 20 条，以 `nextCursor` 继续；历史可跨来源快照版本。列表只返回任务摘要和 Excel 是否可下载，不读取原始日志或 TCP 报告。缺少或损坏的记录跳过，失败、中断及未生成报告的任务仍保留状态；旧任务缺少 `selectedItems` 时从巡检项状态还原。查看详情和下载复用既有按 ID 接口，历史数据不因新巡检而覆盖。
+
+
+### WAF 2.0 每日采集
+
+`waf-snapshot.json` 为版本化云资源快照，存放于容器数据卷；全量同步和单独同步均按启用的 AccessKey 租户采集，Cookie 租户跳过并保留旧切片及原观察时间。当前覆盖中国内地默认资源组内 WAF 2.0 CNAME 域名配置，不覆盖 WAF 3.0、境外区域或其他资源组；`complete` 仅表示所标明范围内采集完成。`tenants[]` 保留采集账号、凭据版本、观察时间、实例状态、API 版本和 `coverage`，未购买实例须有 API 明确返回才记为空。`instances[]` 每条为域名配置，保留 `domain`、`instanceId`、`AccessType`、`Cname`、`SourceIps`、`HttpPort`、`HttpsPort`、`HttpToUserIp`、`HttpsRedirect`、`Version`、`ResourceGroupId` 及租户身份；不会保存任意请求头或证书信息。分页、详情或清单一致性检查失败时不发布新版本。源站是配置而非健康或可达性证据，未指定回源端口不得自行假定。
+
+
+历史版本统计中的 `wafDomains` 是该版本 WAF 快照的域名配置条数，不表示本次任务一定刷新了所有租户；不可用或损坏的快照显示为未采集，空清单显示为 0。旧版本的统计在读取时按其自身快照补算，不修改历史文件。
+
+### WAF 拓扑及请求路径
+
+拓扑生成读取来源版本的 `waf-snapshot.json`；旧版本缺少该文件时保持兼容。每条 WAF 2.0 CNAME 配置创建租户隔离的 `WAF` 节点，并以 `WAF_ORIGIN` 保留配置的源站地址与 WAF 观察时间。只有启用的 DNS CNAME 记录同时匹配受保护域名和 WAF CNAME 时，才建立到 WAF 的边；共同使用同一 CNAME 的不同域名使通用图关联标为 `AMBIGUOUS`。请求路径还要求前一跳 DNS 的域名与当前请求 Host 完全一致，并核对当前协议、监听端口及 HTTP 强制跳转状态。多个配置保留全部候选。
+
+WAF 源站 IP 与唯一 JumpServer 资产关联、云账号不冲突且满足 WAF 2.0 的 HTTP 80 标准条件时，可按阿里云默认规则推断 HTTP 80 回源并检查该资产的同端口 Nginx 路由；标记 `INFERRED`，并提示回源端口未单独采集及连通性未知。其他协议、端口或资产不唯一时保持未解析，不按 IP 猜测 NAT、CLB 或应用。已采集的 Nginx upstream 主机名和端口可继续到现有 DNS 记录，保留运行时 DNS 视图、Host 覆盖和 URI rewrite 未核实的提示。WAF 记录的是配置，不证明当前流量、源站健康或可达性。Nginx 转发后的 Host 与 URI 如依赖未采集的覆盖或 rewrite，沿用既有推断和警告。
+
+
+WAF 源站按请求协议和配置推断的端口，与同一 JumpServer 资产有 PID、匹配绑定地址的 Nginx `appPorts` 观察一致时，优先展示该进程监听证据；它不证明 WAF 实际回源端口或网络可达。进程观察缺失、PID 不明或仅绑定不同地址时保留原有推断与警告，不能把同机其他监听端口替换为回源端口。多个后端路径保留，页面在同等路径长度下优先展示带 PID 监听证据的路径并列出其他候选；进程种类或端口相同不代表唯一应用归属。
+
+
+### Tomcat 监听进程与部署候选
+
+拓扑可为 TCP 监听端点保留 JumpServer 的 Tomcat 进程证据。同一 IP 必须只有一个资产，端口必须只有一条含唯一 PID 且绑定地址匹配的监听记录，且该 PID 对应的 Tomcat 进程直接持有该端口。进程采集必须完整。`-Dcatalina.base` 的 Tomcat 实例名须与 `-Danchor.domainName` 一致，或在该应用名之后带下划线和纯数字实例编号。证据包括 PID、端口、观察时间及名称匹配依据，省略完整启动命令。
+
+请求解析优先匹配 DevOps 中声明的 IP 和端口。同环境的同端口部署有多个候选时，可用上述证据收窄到唯一同名部署。IP 和端口没有声明匹配时，可用同一证据关联请求环境内同 IP、同名且端口为 `unknown` 的部署。唯一关联标记为 `INFERRED`，多候选保留 `AMBIGUOUS`。原始 DevOps 部署端口保持其采集值。

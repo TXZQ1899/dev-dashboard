@@ -20,6 +20,8 @@ export type CatalogUnit = {
   repository?: string;
   systemName: string | null;
   domainName: string | null;
+  systemId: string | null;
+  domainId: string | null;
   managementStatus: string;
   sourcePresence: string;
   environments: {
@@ -42,9 +44,12 @@ export type CatalogInstance = {
   presenceStatus: string;
   managementStatus: string;
   lastSeenAt: string | null;
+  sourceEnvironment: CatalogEnvironment;
+  role: string | null;
   processObservation?: { status: 'MATCHED' | 'NOT_FOUND' | 'UNKNOWN' | 'AMBIGUOUS'; reason: string; observedAt?: string; pid?: number; startedAt?: string; elapsedSeconds?: number; ports?: number[]; portStatus?: string; command?: string };
   attributes: {
     componentRole?: string;
+    pid?: number;
     deploy?: string;
     config?: string;
     repository?: string;

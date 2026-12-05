@@ -448,6 +448,78 @@ test('nginx: hostname backend continues through an existing DOMAIN node', async 
   assert.ok(trace.warnings.some(w => w.includes('uaa.tcc.cn') && w.includes('DOMAIN node')));
 });
 
+test('nginx: shared direct hostname uses the matching proxy_pass scheme and port in both graph formats', async () => {
+  const { resolveRequestPath } = await framework();
+  const hostname = 'inner.example.test';
+  const target = domain(hostname);
+  const registry = await dnsNginxRegistry();
+  const records = ['80', '443', '8443'].map(port => ({ host: hostname, port, resolution: 'hostname' }));
+  for (const [proxy, expected] of [
+    [`http://${hostname}`, '80'],
+    [`https://${hostname}`, '443'],
+    [`https://${hostname}:8443`, '8443'],
+  ]) {
+    for (const scoped of [false, true]) {
+      const topo = nginxTopology({ target: proxy, upstreamName: hostname, backendIps: [] });
+      topo.up.attributes.recordedBackends = records;
+      if (scoped) topo.route.attributes.recordedBackends = records.filter(item => item.port === expected);
+      const trace = resolveRequestPath('https://api.example.com/order/123', graph([...topo.nodes, target], topo.edges), { registry });
+      const [path] = trace.paths;
+      assert.equal(path.steps.at(-1).rule, 'nginx:direct-hostname');
+      assert.equal(path.effectiveRequest.port, Number(expected));
+      assert.equal(path.effectiveRequest.scheme, new URL(proxy).protocol.slice(0, -1));
+      assert.equal(path.effectiveRequest.path, '/order/123');
+    }
+  }
+});
+
+test('nginx: a named upstream with ambiguous member ports stays unresolved', async () => {
+  const { resolveRequestPath } = await framework();
+  const topo = nginxTopology({ backendIps: [] });
+  topo.up.attributes.recordedBackends = ['80', '443'].map(port => ({ host: 'inner.example.test', port, resolution: 'hostname' }));
+  const trace = resolveRequestPath('https://api.example.com/order/123', graph(topo.nodes, topo.edges), { registry: await dnsNginxRegistry() });
+  const [path] = trace.paths;
+  assert.equal(path.stoppedAt, topo.up.id);
+  assert.equal(path.status, 'AMBIGUOUS');
+  assert.match(path.warnings.join(' '), /uses multiple ports/);
+});
+
+test('nginx: PrivateZone evidence only overrides DNS for the confirmed source asset', async () => {
+  const { resolveRequestPath, ResolverRegistry, DnsResolver, NginxResolver } = await framework();
+  const { confirmedPrivateDnsAnswers } = await import('../lib/topology/request/private-dns.ts');
+  const hostname = 'inner.example.test';
+  const target = domain(hostname);
+  const privateIp = '10.2.2.2';
+  const privateHost = host(privateIp);
+  const otherHost = host('192.0.2.8');
+  const record = { id: 'record-1', name: hostname, type: 'A', value: privateIp, status: '启用' };
+  const snapshot = { available: true, zones: [{ id: 'zone-1', visibility: 'private', records: [record] }] };
+  const topo = nginxTopology({ target: `http://${hostname}`, upstreamName: hostname, backendIps: [] });
+  const confirmation = { hostname, ip: privateIp, zoneId: 'zone-1', sourceAssetId: topo.assetId, observedAt: OBSERVED_AT };
+  topo.up.attributes.recordedBackends = [{ host: hostname, port: '80', resolution: 'hostname' }];
+  const g = graph([...topo.nodes, target, privateHost, otherHost], [
+    ...topo.edges, edge('public-dns', target.id, otherHost.id, 'RESOLVES_TO'),
+  ]);
+
+  for (const [confirmed, expected] of [
+    [confirmation, privateHost],
+    [{ ...confirmation, sourceAssetId: 'other-asset' }, otherHost],
+    [{ ...confirmation, ip: '10.2.2.3' }, otherHost],
+  ]) {
+    const answers = confirmedPrivateDnsAnswers(snapshot, [confirmed]);
+    const registry = new ResolverRegistry().register(new DnsResolver()).register(new NginxResolver(answers));
+    const [path] = resolveRequestPath('https://api.example.com/order/123', g, { registry }).paths;
+    assert.equal(path.nodes.at(-1).id, expected.id);
+    if (expected === privateHost) {
+      assert.equal(path.steps.at(-1).rule, 'dns:private-record');
+      assert.equal(path.steps.at(-1).confidence, 'INFERRED');
+      assert.equal(path.steps.at(-1).evidence[1].observedAt, OBSERVED_AT);
+    }
+    const [entryPath] = resolveRequestPath(`http://${hostname}/order/123`, g, { registry }).paths;
+    assert.equal(entryPath.nodes.at(-1).id, otherHost.id);
+  }
+});
+
 test('nginx: dynamic and unix backend targets stop with unsupported warnings', async () => {
   const { resolveRequestPath, STOP_REASON } = await framework();
   for (const [upstreamName, target, expectedWord] of [
@@ -532,6 +604,7 @@ test('registry: default registry registers DNS → NAT → CLB → NGINX → DEP
   const registry = createDefaultResolverRegistry();
   assert.deepEqual(registry.list().map(r => r.name), [
     RESERVED_RESOLVER_NAMES.DNS,
+    RESERVED_RESOLVER_NAMES.WAF,
     RESERVED_RESOLVER_NAMES.NAT,
     RESERVED_RESOLVER_NAMES.CLB,
     RESERVED_RESOLVER_NAMES.NGINX,

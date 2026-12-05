@@ -14,13 +14,60 @@ import { extractJvmFlags } from '@/lib/server-processes';
 import { suggestGcLogPath } from '@/lib/jvm-gc-path';
 import {
   catalogNeedsPolling, configurationLabels, isHistoricalCatalog,
-  type CatalogEnvironment, type CatalogInstance, type CatalogResult,
+  type CatalogEnvironment, type CatalogInstance, type CatalogResult, type CatalogUnit,
 } from '@/lib/deployment-catalog';
 import './deployment-units.css';
 
 const catalogEnvs: CatalogEnvironment[] = [...envs, 'UNIDENTIFIED'];
 const catalogLabels: Record<CatalogEnvironment, string> = { ...labels, UNIDENTIFIED: '待识别' };
 const categoryLabel = (category: string) => ({ APPLICATION: '应用', Elasticsearch: 'ES', Zookeeper: 'ZK' }[category] || category);
+
+type BusinessOptions = { domains: { id: string; name: string }[]; systems: { id: string; name: string; domainId: string }[] };
+
+function CatalogEditor({ unit, instance, onSaved }: { unit?: CatalogUnit; instance?: CatalogInstance; onSaved: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState(unit?.name || '');
+  const [domain, setDomain] = useState(unit?.domainId || '');
+  const [system, setSystem] = useState(unit?.systemId || '');
+  const [environment, setEnvironment] = useState<CatalogEnvironment>(instance?.environment || 'UNIDENTIFIED');
+  const [role, setRole] = useState(instance?.role || '');
+  const [options, setOptions] = useState<BusinessOptions | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!open || !unit) return;
+    const controller = new AbortController();
+    fetch('/api/catalog/business-options', { cache: 'no-store', signal: controller.signal }).then(readJson<BusinessOptions>)
+      .then(setOptions).catch((err: unknown) => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '业务分类读取失败'); });
+    return () => controller.abort();
+  }, [open, unit]);
+  async function save() {
+    setBusy(true); setError('');
+    try {
+      await fetch('/api/catalog/deployment-units/edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(unit
+        ? { kind: 'unit', id: unit.id, name, domainId: domain || null, systemId: system || null }
+        : { kind: 'instance', id: instance?.id, environment, role }) }).then(readJson);
+      setOpen(false); onSaved();
+    } catch (err) { setError(err instanceof Error ? err.message : '保存失败'); }
+    finally { setBusy(false); }
+  }
+  return <Dialog open={open} onOpenChange={setOpen}>
+    <DialogTrigger render={<Button variant="outline" size="sm" aria-label={unit ? `编辑 ${unit.name}` : `编辑实例 ${instance?.ip || ''}`}>编辑</Button>} />
+    <DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>{unit ? '编辑部署单元' : '编辑部署实例'}</DialogTitle><DialogDescription>{unit ? '人工设置会保留，不随来源更新覆盖。' : '环境和角色仅修改目录管理信息，保留原始来源记录。'}</DialogDescription></DialogHeader>
+      {unit ? <div className="jvm-export-form">
+        <label className="jvm-adjust-field"><span>部署单元名称</span><Input value={name} maxLength={255} onChange={(e) => setName(e.target.value)} /></label>
+        <label className="jvm-adjust-field"><span>业务领域</span><select value={domain} onChange={(e) => { setDomain(e.target.value); setSystem(''); }} disabled={!options}><option value="">未归属</option>{options?.domains.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>
+        <label className="jvm-adjust-field"><span>业务系统</span><select value={system} onChange={(e) => setSystem(e.target.value)} disabled={!domain || !options}><option value="">未归属</option>{options?.systems.filter((s) => s.domainId === domain).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
+      </div> : <div className="jvm-export-form">
+        <label className="jvm-adjust-field"><span>环境</span><select value={environment} onChange={(e) => setEnvironment(e.target.value as CatalogEnvironment)}>{catalogEnvs.map((env) => <option key={env} value={env}>{catalogLabels[env]}</option>)}</select></label>
+        <label className="jvm-adjust-field"><span>角色</span><Input value={role} maxLength={255} onChange={(e) => setRole(e.target.value)} placeholder="未指定" /></label>
+        {instance?.sourceEnvironment && <small>来源环境：{catalogLabels[instance.sourceEnvironment]}</small>}
+      </div>}
+      {error && <p className="catalog-message catalog-error" role="alert">{error}</p>}
+      <DialogFooter><Button variant="outline" size="sm" onClick={() => setOpen(false)} disabled={busy}>取消</Button><Button size="sm" onClick={save} disabled={busy || !!unit && (!options || !name.trim())}>{busy ? '保存中…' : '保存'}</Button></DialogFooter>
+    </DialogContent>
+  </Dialog>;
+}
 
 async function readJson<T>(response: Response): Promise<T> {
   const body: unknown = await response.json();
@@ -209,22 +256,32 @@ function InstanceDetails({ unitId, environment, snapshotHash, includeHistory, on
   if (error) return <div className="catalog-message" role="alert">{error} <Button variant="outline" size="sm" onClick={onReload}>刷新列表</Button></div>;
   if (!rows) return <output className="catalog-message">正在读取实例…</output>;
   if (!rows.length) return <div className="catalog-message">此环境暂无可定位实例。未配置、未解析或尚未观察到的情况请结合环境状态查看。</div>;
+  if (!application) return <div className="catalog-instance-scroll"><Table className="catalog-instance-table">
+    <TableHeader><TableRow><TableHead>服务器 IP / 服务地址</TableHead><TableHead>监听端口</TableHead><TableHead>角色</TableHead><TableHead>PID</TableHead><TableHead>启动时间</TableHead><TableHead>运行时间</TableHead><TableHead>操作</TableHead></TableRow></TableHeader>
+    <TableBody>{rows.map((instance) => <TableRow key={instance.id}>
+      <TableCell>{instance.attributes.componentRole === 'KIBANA' && <span>Kibana（配套服务） </span>}{instance.ip ? <a className="catalog-app-link" href={`/jumpserver?q=${encodeURIComponent(instance.ip)}&view=processes`}><code>{instance.ip}</code></a> : <code>{instance.attributes.serviceEndpoints?.map((endpoint) => endpoint.address).join(', ') || '—'}</code>}{instance.sourceEnvironment !== instance.environment && <small>来源环境：{catalogLabels[instance.sourceEnvironment]}</small>}
+        {kong && instance.ip && instance.presenceStatus === 'PRESENT' && <> · <a className="catalog-config-button" href={`/deployment-units/kong-config?unitId=${encodeURIComponent(unitId)}&gateway=${encodeURIComponent(instance.ip)}`} target="_blank" rel="noopener noreferrer">查看配置 ↗</a></>}</TableCell>
+      <TableCell>{instance.attributes.observedEndpoints?.length ? <>{instance.attributes.observedEndpoints.map((endpoint) => `${endpoint.ip}:${endpoint.port}/${endpoint.protocol}`).join(', ')}{instance.attributes.portBasis === 'DOCKER_PUBLISHED' ? '（含 Docker 发布端口）' : instance.attributes.portBasis === 'OBSERVED_LISTENERS_AND_METADATA' ? '（监听或发布端口）' : ''}</> : instance.port && instance.attributes.portBasis === 'LIVE_LISTENER' ? `${instance.port}（实测监听）` : instance.port && instance.attributes.portBasis === 'DOCKER_PUBLISHED' ? `${instance.port}（Docker 发布端口）` : instance.port && instance.attributes.portBasis === 'OBSERVED_LISTENERS_AND_METADATA' ? `${instance.port}（监听或发布端口）` : '—'}</TableCell>
+      <TableCell>{instance.role || '—'}</TableCell><TableCell title={`目录观察时间：${formatBeijingTime(instance.lastSeenAt, '未知')}`}>{instance.attributes.pid ?? '—'}</TableCell><TableCell>—</TableCell><TableCell>—</TableCell><TableCell><CatalogEditor instance={instance} onSaved={onReload} /></TableCell>
+    </TableRow>)}</TableBody>
+  </Table></div>;
   return <div className="catalog-instance-scroll"><Table className="catalog-instance-table">
     <TableHeader><TableRow>
       <TableHead>服务器 IP / 服务地址</TableHead><TableHead>声明端口</TableHead>
       {application && <TableHead>实际端口</TableHead>}
       <TableHead>Git 分支</TableHead><TableHead>{application ? '部署 ID / 进程 ID' : '部署 ID / 配置 ID'}</TableHead>
-      <TableHead>{application ? '进程启动时间' : '最后发布时间（Push In）'}</TableHead><TableHead>{application ? '进程运行时间' : '发布状态'}</TableHead>
+      <TableHead>{application ? '进程启动时间' : '最后发布时间（Push In）'}</TableHead><TableHead>{application ? '进程运行时间' : '发布状态'}</TableHead><TableHead>角色</TableHead><TableHead>操作</TableHead>
       {kong && <TableHead>配置</TableHead>}
     </TableRow></TableHeader>
     <TableBody>{rows.map((instance) => <TableRow key={instance.id}>
-      <TableCell>{instance.attributes.componentRole === 'KIBANA' && <span>Kibana（配套服务） </span>}{instance.ip ? <a className="catalog-app-link" href={`/jumpserver?q=${encodeURIComponent(instance.ip)}&view=processes`}><code>{instance.ip}</code></a> : <><code>{instance.attributes.serviceEndpoints?.map((endpoint) => endpoint.address).join(', ') || '未提供'}</code>{!!instance.dmsIps?.length && <small title="DMS 登记的实例 IP，不代表已核实的物理主机">DMS 实例 IP：{instance.dmsIps.join(', ')}</small>}</>}</TableCell>
+      <TableCell>{instance.attributes.componentRole === 'KIBANA' && <span>Kibana（配套服务） </span>}{instance.ip ? <a className="catalog-app-link" href={`/jumpserver?q=${encodeURIComponent(instance.ip)}&view=processes`}><code>{instance.ip}</code></a> : <><code>{instance.attributes.serviceEndpoints?.map((endpoint) => endpoint.address).join(', ') || '未提供'}</code>{!!instance.dmsIps?.length && <small title="DMS 登记的实例 IP，不代表已核实的物理主机">DMS 实例 IP：{instance.dmsIps.join(', ')}</small>}</>}{instance.sourceEnvironment !== instance.environment && <small>来源环境：{catalogLabels[instance.sourceEnvironment]}</small>}</TableCell>
       <TableCell title={instance.attributes.portBasis === 'DMS_RECORD' ? 'DMS 登记的访问端口，未核验实际监听' : instance.attributes.portBasis === 'DOCKER_PUBLISHED' ? 'Docker 发布的宿主机 TCP 端口；服务监听容器端口' : instance.attributes.portBasis === 'LIVE_LISTENER' ? '核查时进程持有的 TCP 监听端口' : instance.attributes.portBasis === 'APPLICATION_DEFAULT' ? '沿用应用声明端口，未核验实际监听' : '部署记录中的声明端口，未核验实际监听'}>{instance.port || instance.attributes.observedEndpoints?.map((endpoint) => `${endpoint.ip}:${endpoint.port}/${endpoint.protocol}`).join(', ') || '未提供'}</TableCell>
       {application && <TableCell title={instance.processObservation?.reason}>{instance.processObservation?.status === 'MATCHED' ? instance.processObservation.ports?.join('、') || (instance.processObservation.portStatus === 'complete' ? '未发现监听端口' : '未采集') : instance.processObservation?.status === 'NOT_FOUND' ? <span className="catalog-warning">无进程</span> : instance.processObservation?.status === 'AMBIGUOUS' ? '关联待确认' : '未采集或待确认'}</TableCell>}
       <TableCell title={instance.attributes.branchSource}>{instance.attributes.branch || '未提供'}</TableCell>
       <TableCell><code>{instance.attributes.deploy || '—'} / {application ? instance.processObservation?.pid ?? '—' : instance.attributes.config || '—'}</code></TableCell>
       <TableCell title={application ? `采集时间：${formatBeijingTime(instance.processObservation?.observedAt, '未知')}` : instance.attributes.publishTimeSource}>{application ? formatBeijingTime(instance.processObservation?.startedAt, '—') : instance.attributes.lastPublishedAt || '无记录'}</TableCell>
       <TableCell title={application ? '运行时间截至采集时刻' : undefined}>{application ? typeof instance.processObservation?.elapsedSeconds === 'number' && instance.processObservation.elapsedSeconds >= 0 ? `${Math.floor(instance.processObservation.elapsedSeconds / 86400)} 天` : '—' : instance.attributes.publishStatus || '未提供'}</TableCell>
+      <TableCell>{instance.role || '—'}</TableCell><TableCell><CatalogEditor instance={instance} onSaved={onReload} /></TableCell>
       {kong && <TableCell>{instance.ip && instance.presenceStatus === 'PRESENT' ? <a className="catalog-config-button" href={`/deployment-units/kong-config?unitId=${encodeURIComponent(unitId)}&gateway=${encodeURIComponent(instance.ip)}`} target="_blank" rel="noopener noreferrer">查看配置 ↗</a> : '—'}</TableCell>}
     </TableRow>)}</TableBody>
   </Table></div>;
@@ -351,7 +408,7 @@ export default function DeploymentUnits() {
     </div>
     <div className="list-notice catalog-notice"><span>应用数据来自 DevOps 快照；组件来自进程、配置核查及 DMS 登记。环境待识别不表示任何正式环境。</span></div>
     {error && !loading && <div className="catalog-message catalog-error" role="alert">{error}<Button variant="outline" size="sm" onClick={reload}>重试读取</Button></div>}
-    {configError && <div className="catalog-message catalog-error" role="alert">{configError}</div>}
+    {category === 'APPLICATION' && configError && <div className="catalog-message catalog-error" role="alert">{configError}</div>}
     {result?.job.error && <div className="catalog-message catalog-error" role="alert">{result.job.error}</div>}
     {result?.source && !result.activeSnapshot.matchesCatalog && <output className="catalog-message">
       {historical ? '当前应用快照较旧或采集时间未知，部署目录保留可确定时间的较新观察及管理信息。' : '当前应用快照尚未完成目录更新，下面仍显示最近成功导入的数据。'}
@@ -401,14 +458,15 @@ export default function DeploymentUnits() {
       <output className="result-line">{loading ? '正在读取部署目录…' : `共 ${result?.pagination.total || 0} 个部署单元`}</output>
       <Table className="app-table catalog-table">
         <TableHeader><TableRow>
-          <TableHead>部署单元</TableHead><TableHead>应用配置</TableHead><TableHead>来源应用 ID</TableHead><TableHead>单元类型</TableHead>
+          <TableHead>部署单元</TableHead>{category === 'APPLICATION' && <><TableHead>应用配置</TableHead><TableHead>来源应用 ID</TableHead></>}<TableHead>单元类型</TableHead>
           <TableHead>业务领域 / 系统</TableHead>{catalogEnvs.map((env) => <TableHead key={env}>{catalogLabels[env]}</TableHead>)}
+          <TableHead>操作</TableHead>
         </TableRow></TableHeader>
         <TableBody>{!loading && result?.units.map((unit) => <Fragment key={unit.id}>
           <TableRow>
             <TableCell><strong>{unit.name}</strong><small className="catalog-code" title={unit.id}>{unit.code}</small>{unit.groupingState === 'PENDING' && <small className="catalog-warning">编组待确认</small>}</TableCell>
-            <TableCell>{unit.unitType === 'APPLICATION' && unit.appId && configIds.has(unit.appId) && <a className="catalog-config-button" href={`/applications/config/${encodeURIComponent(unit.appId)}`} target="_blank" rel="noopener noreferrer" aria-label={`查看 ${unit.name} 应用配置`}>应用配置 ↗</a>}</TableCell>
-            <TableCell>{unit.appId ? <a className="catalog-app-link" href={`/applications?appId=${encodeURIComponent(unit.appId)}`}>{unit.appId}</a> : '无应用关联'}</TableCell>
+            {category === 'APPLICATION' && <><TableCell>{unit.appId && configIds.has(unit.appId) && <a className="catalog-config-button" href={`/applications/config/${encodeURIComponent(unit.appId)}`} target="_blank" rel="noopener noreferrer" aria-label={`查看 ${unit.name} 应用配置`}>应用配置 ↗</a>}</TableCell>
+            <TableCell>{unit.appId ? <a className="catalog-app-link" href={`/applications?appId=${encodeURIComponent(unit.appId)}`}>{unit.appId}</a> : '无应用关联'}</TableCell></>}
             <TableCell>{unit.unitType === 'APPLICATION' ? '应用' : unit.unitType}<small>{unit.appType || '来源类型未提供'}</small></TableCell>
             <TableCell>{unit.domainName || '未分类'}<small>{unit.systemName || '未归属系统'}</small></TableCell>
             {catalogEnvs.map((env) => {
@@ -421,13 +479,14 @@ export default function DeploymentUnits() {
               </Button>}{!!value?.unresolvedCount && <small className="catalog-warning">{value.unresolvedCount} 条待解析</small>}
               </TableCell>;
             })}
+            <TableCell><CatalogEditor unit={unit} onSaved={reload} /></TableCell>
           </TableRow>
-          {catalogEnvs.filter((env) => !loading && expanded === `${unit.id}:${env}`).map((env) => <TableRow key={env} className="expanded-row"><TableCell colSpan={9}>
+          {catalogEnvs.filter((env) => !loading && expanded === `${unit.id}:${env}`).map((env) => <TableRow key={env} className="expanded-row"><TableCell colSpan={category === 'APPLICATION' ? 10 : 8}>
             <div id={`catalog-${unit.id}:${env}`} className="catalog-instance-heading">{unit.name} / {catalogLabels[env]}{unit.unitType === 'APPLICATION' && env !== 'UNIDENTIFIED' && <a className="catalog-config-button" href={`/deployment-units/inspection?unitId=${encodeURIComponent(unit.id)}&environment=${encodeURIComponent(env)}`} target="_blank" rel="noopener noreferrer">一键巡检 ↗</a>}{unit.unitType === 'APPLICATION' && <EnvironmentJvmPanel key={`${unit.id}:${env}`} unitId={unit.id} environment={env as CatalogEnvironment} snapshotHash={result.source?.snapshotSha256 || ''} application />}</div>
-            <InstanceDetails key={`${result.source?.snapshotSha256}:${includeHistory}`} unitId={unit.id} environment={env} snapshotHash={result.source?.snapshotSha256 || ''} includeHistory={includeHistory} onReload={reload} application={unit.unitType === 'APPLICATION'} kong={unit.appType === 'Kong' && env === 'UNIDENTIFIED'} cache={instanceCache.current} cacheKey={JSON.stringify([unit.id, env, includeHistory, result.source?.runId, result.activeSnapshot.version, result.job.finishedAt])} />
+            <InstanceDetails key={`${result.source?.snapshotSha256}:${includeHistory}`} unitId={unit.id} environment={env} snapshotHash={result.source?.snapshotSha256 || ''} includeHistory={includeHistory} onReload={reload} application={unit.unitType === 'APPLICATION'} kong={unit.appType === 'Kong'} cache={instanceCache.current} cacheKey={JSON.stringify([unit.id, env, includeHistory, result.source?.runId, result.activeSnapshot.version, result.job.finishedAt])} />
           </TableCell></TableRow>)}
         </Fragment>)}
-        {!loading && !result?.units.length && <TableRow><TableCell colSpan={9}><div className="empty-state"><Layers3 size={28} />
+        {!loading && !result?.units.length && <TableRow><TableCell colSpan={category === 'APPLICATION' ? 10 : 8}><div className="empty-state"><Layers3 size={28} />
           <h2>{result?.source ? '未找到匹配的部署单元' : '尚未建立部署目录'}</h2>
           <p>{result?.source ? '调整搜索或勾选历史单元后重试。' : '使用当前已有应用快照创建部署单元和环境实例，无需重新采集。'}</p>
         </div></TableCell></TableRow>}

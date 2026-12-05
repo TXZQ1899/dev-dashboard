@@ -1,0 +1,6 @@
+prop_name	prop_value
+kongApi_url_prod	http://devops.folidaymall.com/kong_api_prod
+kongApi_url_test	http://devops.folidaymall.com/kong_api_test
+kongApi_url_uat	http://devops.folidaymall.com/kong_api_test
+pkg_repository_server_ip	10.179.2.153
+TEST	http://devopspkg.folidaymall.com/install_packages/

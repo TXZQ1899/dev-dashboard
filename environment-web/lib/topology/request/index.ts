@@ -20,6 +20,7 @@ export {
   STOP_REASON,
 } from './engine.ts';
 export type { ResolveOptions } from './engine.ts';
+export { WafResolver } from './resolvers/waf.ts';
 export { DnsResolver } from './resolvers/dns.ts';
 export { NatResolver } from './resolvers/nat.ts';
 export { ClbResolver } from './resolvers/clb.ts';
@@ -38,12 +39,14 @@ export {
 } from './endpoint.ts';
 export type { DnatRuleMatch, EndpointResolution } from './endpoint.ts';
 import { ResolverRegistry } from './resolver.ts';
+import { WafResolver } from './resolvers/waf.ts';
 import { DnsResolver } from './resolvers/dns.ts';
 import { NatResolver } from './resolvers/nat.ts';
 import { ClbResolver } from './resolvers/clb.ts';
 import { NginxResolver } from './resolvers/nginx.ts';
 import { DeploymentResolver } from './resolvers/deployment.ts';
 import { RepositoryResolver } from './resolvers/repository.ts';
+import type { PrivateDnsAnswer } from './private-dns.ts';
 
 /**
  * Built-in registry in chain order: DNS first (host entry + CNAME/A hops), then
@@ -54,12 +57,13 @@ import { RepositoryResolver } from './resolvers/repository.ts';
  * the engine default registry stays empty so framework-level behavior is
  * unchanged.
  */
-export function createDefaultResolverRegistry(): ResolverRegistry {
+export function createDefaultResolverRegistry(privateDns?: ReadonlyMap<string, PrivateDnsAnswer>): ResolverRegistry {
   return new ResolverRegistry()
     .register(new DnsResolver())
+    .register(new WafResolver())
     .register(new NatResolver())
     .register(new ClbResolver())
-    .register(new NginxResolver())
+    .register(new NginxResolver(privateDns))
     .register(new DeploymentResolver())
     .register(new RepositoryResolver());
 }

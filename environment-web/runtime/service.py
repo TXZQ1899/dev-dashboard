@@ -40,14 +40,15 @@ DATA = Path(os.environ.get('ENVSCOPE_DATA', '/data'))
 APP = Path(os.environ.get('ENVSCOPE_APP', '/app'))
 ALLOWED_HOSTS = tuple(h for h in os.environ.get('ENVSCOPE_ALLOWED_HOSTS', '').replace(' ', '').split(',') if h)
 FILES = ('snapshot.json', 'repositories.json', 'jumpserver-snapshot.json', 'ecs-snapshot.json')
-OPTIONAL_FILES = ('clb-snapshot.json', 'nat-snapshot.json', 'server-specs.json', 'dms-snapshot.json', 'cloud-dns-snapshot.json')
+OPTIONAL_FILES = ('clb-snapshot.json', 'nat-snapshot.json', 'server-specs.json', 'dms-snapshot.json', 'cloud-dns-snapshot.json', 'waf-snapshot.json')
 EMPTY_CLB = {'collectedAt': None, 'instances': [], 'available': False}
 EMPTY_NAT = {'collectedAt': None, 'gateways': [], 'available': False, 'region': 'cn-shanghai'}
 EMPTY_SPECS = {'collectedAt': None, 'specs': [], 'available': False}
 EMPTY_DNS = {'schemaVersion': 2, 'collectedAt': None, 'zones': [], 'tenants': [], 'available': False}
+EMPTY_WAF = {'schemaVersion': 2, 'collectedAt': None, 'instances': [], 'tenants': [], 'available': False}
 EMPTY_DMS = {'collectedAt': None, 'instances': [], 'available': False}
 OPTIONAL_DEFAULTS = {'clb-snapshot.json': EMPTY_CLB, 'nat-snapshot.json': EMPTY_NAT,
-                     'server-specs.json': EMPTY_SPECS, 'dms-snapshot.json': EMPTY_DMS, 'cloud-dns-snapshot.json': EMPTY_DNS}
+                     'server-specs.json': EMPTY_SPECS, 'dms-snapshot.json': EMPTY_DMS, 'cloud-dns-snapshot.json': EMPTY_DNS, 'waf-snapshot.json': EMPTY_WAF}
 TOPOLOGY_DYNAMIC_FILES = FILES + OPTIONAL_FILES
 TOPOLOGY_STATIC_FILES = ('dns-snapshot.json', 'eip-snapshot.json')
 JUMPSERVER_VIEWS = ('jumpserver-assets.json', 'jumpserver-routes.json')
@@ -56,12 +57,12 @@ NGINX_EXPORT_FILES = {
     'nginx-applications.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 }
 PATH_KINDS = ('domain', 'application', 'host')
-PATH_NODE_TYPES = ('DOMAIN','EIP','NAT_GATEWAY','DNAT_RULE','CLB','CLB_LISTENER','SERVER_GROUP','HOST','ENDPOINT','NGINX_ROUTE','UPSTREAM','APPLICATION','DEPLOYMENT','REPOSITORY')
+PATH_NODE_TYPES = ('DOMAIN','WAF','WAF_ORIGIN','EIP','NAT_GATEWAY','DNAT_RULE','CLB','CLB_LISTENER','SERVER_GROUP','HOST','ENDPOINT','NGINX_ROUTE','UPSTREAM','APPLICATION','DEPLOYMENT','REPOSITORY')
 PATH_ENVIRONMENTS = ('PRODUCT','TEST','SIMULATION','GLOBAL','UNKNOWN')
 REQUEST_ENVIRONMENTS = ('PRODUCT','TEST','SIMULATION')
 # Single-source sync kinds that may run concurrently with a primary job, mapped
 # to the display names used by collect.py's parallel_collect() source states.
-SOURCE_LABELS = {'ecs':'ECS','clb':'CLB','nat':'NAT','dms':'DMS','cloud-dns':'CLOUD-DNS','jumpserver':'JumpServer',
+SOURCE_LABELS = {'ecs':'ECS','clb':'CLB','nat':'NAT','dms':'DMS','cloud-dns':'CLOUD-DNS','waf':'WAF','jumpserver':'JumpServer',
                  'codeup':'Codeup','devops':'DevOps'}
 TZ = ZoneInfo('Asia/Shanghai')
 
@@ -135,6 +136,18 @@ def bounded_int(params, key, default, minimum, maximum):
     return value
 
 
+def waf_domain_count(folder):
+    """Return the count only for a readable, available WAF snapshot."""
+    try:
+        snapshot = read(folder/'waf-snapshot.json', {})
+    except (OSError, ValueError):
+        return None
+    if not isinstance(snapshot, dict) or snapshot.get('available') is not True:
+        return None
+    rows = snapshot.get('instances')
+    return len(rows) if isinstance(rows, list) else None
+
+
 def validate(folder):
     data = {name: read(folder / name) for name in FILES}
     inventory, repos, jump = [data[name] for name in FILES[:3]]
@@ -164,11 +177,11 @@ def validate(folder):
             if not scopes or any(s.get('complete') is not True for s in scopes):
                 raise ValueError(f'{source.upper()} 租户采集范围不完整')
             expected = {(t['tenantId'], region) for t in planned if source in t['sources']
-                        for region in ([''] if source in ('dms', 'cloud-dns') else t['regions'])}
+                        for region in ([''] if source in ('dms', 'cloud-dns', 'waf') else t['regions'])}
             actual = {(s['tenantId'], s.get('region', '')) for s in scopes}
             if not expected.issubset(actual): raise ValueError(f'{source.upper()} 缺少计划中的租户数据')
             for row in snapshot.get(field, []):
-                scope_key = (row.get('tenantId'), '' if source in ('dms', 'cloud-dns') else row.get('region', ''))
+                scope_key = (row.get('tenantId'), '' if source in ('dms', 'cloud-dns', 'waf') else row.get('region', ''))
                 if scope_key not in actual or not row.get('resourceKey'):
                     raise ValueError(f'{source.upper()} 资源缺少租户来源身份')
             for tenant in planned:
@@ -211,6 +224,7 @@ def validate(folder):
     return {'applications': len(inventory['apps']), 'repositories': len(repos['repos']), 'servers': len(ids),
             'ecs': len(data[FILES[3]].get('instances', [])), 'clb': len(clb['instances']) if clb.get('available') else None,
             'dms': len(dms['instances']) if dms.get('available') else None,
+            'wafDomains': waf_domain_count(folder),
             'dnsZones': len(cloud_dns['zones']) if cloud_dns.get('available') else None,
             'dnsRecords': sum(z['recordCount'] for z in cloud_dns['zones']) if cloud_dns.get('available') else None,
             'nat': len(nat['gateways']) if nat.get('available') else None,
@@ -765,7 +779,7 @@ class Service:
         directory = str(APP/'runtime'/'environment_inspection')
         if directory not in sys.path: sys.path.insert(0, directory)
         import kong_scan
-        data = self.catalog_store.read(unit_id=unit_id, environment='UNIDENTIFIED', presence='present')
+        data = self.catalog_store.read(unit_id=unit_id, presence='present')
         units = self.catalog_store.read(query=data.get('unitName') or '', category='Kong', page_size=100).get('units', [])
         if data.get('unitType') != 'MIDDLEWARE' or not any(u.get('id') == unit_id and u.get('appType') == 'Kong' for u in units): raise ValueError('仅 Kong 部署单元支持查看')
         ips = {x.get('ip') for x in data.get('instances', []) if x.get('ip')}
@@ -825,10 +839,16 @@ class Service:
             return {'job': None}
         return self.environment_check_state(job.get('id'))
 
+    def require_source_environments(self, unit_id):
+        data = self.catalog_store.read(unit_id=unit_id, presence='present')
+        if any(row.get('sourceEnvironment', row.get('environment')) != row.get('environment') for row in data.get('instances', [])):
+            raise ValueError('实例目录环境与 DevOps 来源环境不一致，暂不能执行巡检或调整 DevOps 配置')
+
     def environment_check_preview(self, unit_id, environment):
         from application_check import ips
         if not isinstance(unit_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', unit_id) or environment not in REQUEST_ENVIRONMENTS:
             raise ValueError('无效部署单元或环境')
+        self.require_source_environments(unit_id)
         data = self.catalog_query({'unitId':[unit_id], 'environment':[environment], 'presence':['present']})
         if data.get('unitType') != 'APPLICATION': raise ValueError('仅应用部署单元支持环境巡检')
         if not data.get('activeSnapshot', {}).get('matchesCatalog'): raise ValueError('目录与当前快照不同，请先更新部署单元')
@@ -1130,6 +1150,7 @@ class Service:
             raise ValueError('请求参数无效')
         if len(xms) > 32 or len(xmx) > 32: raise ValueError('堆大小格式无效')
         with self.devops_jvm_lock:
+            self.require_source_environments(unit_id)
             unit = self.catalog_store.read(unit_id=unit_id, environment=environment, presence='present')
             app_id = unit.get('appId')
             if unit.get('unitType') != 'APPLICATION' or not re.fullmatch(r'\d+', str(app_id or '')):
@@ -2101,7 +2122,12 @@ class Service:
     def status(self):
         with self.lock:
             saved = credentials()
-            versions = [read(p) for p in (DATA/'versions').glob('*/version.json')]
+            versions = []
+            for path in (DATA/'versions').glob('*/version.json'):
+                report = read(path)
+                if report.get('status') == 'ready' and isinstance(report.get('counts'), dict) and 'wafDomains' not in report['counts']:
+                    report = {**report, 'counts': {**report['counts'], 'wafDomains': waf_domain_count(path.parent)}}
+                versions.append(report)
             job = self._job_view(dict(self.job)) if self.job else None
             alerts = read(DATA/'cookie-alerts.json', {})
             tenants = tenancy.normalize(saved)['tenants']
@@ -2313,7 +2339,7 @@ class Service:
                     if success.get('status') != 'ready': continue
                     planned = any(t.get('tenantId') == tenant_id and source in t.get('sources', []) and
                                   t.get('credentialVersion') == alert.get('credentialVersion') and
-                                  failure['region'] in ([''] if source in ('dms', 'cloud-dns') else t.get('regions', []))
+                                  failure['region'] in ([''] if source in ('dms', 'cloud-dns', 'waf') else t.get('regions', []))
                                   for t in success.get('cloudPlan', []))
                     if planned:
                         del alerts[tenant_id]
@@ -2487,7 +2513,7 @@ class Service:
             if self.archive_job and self.archive_job.get('status') == 'running': raise ValueError('请等待日志下载结束后再采集或切换版本')
             if self.check_job and self.check_job.get('status') == 'running' or self.environment_check_job and self.environment_check_job.get('status') == 'running': raise ValueError('请等待应用核验任务结束后再采集或切换版本')
             if self.backend is None: raise ValueError('应用正在恢复当前版本，请稍后重试')
-            source_modes = ('codeup', 'ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'aliyun', 'jumpserver', 'devops', 'jumpserver_asset', 'devops_app')
+            source_modes = ('codeup', 'ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'waf', 'aliyun', 'jumpserver', 'devops', 'jumpserver_asset', 'devops_app')
             # While a job is running only a single-source retry whose source already
             # failed in the running full sync may start, and it runs concurrently.
             is_extra = False
@@ -2511,8 +2537,10 @@ class Service:
                         raise ValueError('请先保存 DevOps 和 JumpServer Cookie' if missing_other else aliyun_hint)
                     tenancy.select(saved)
                     tenancy.select(saved, 'codeup')
-                elif kind in ('ecs','clb','nat','dms','cloud-dns','codeup','aliyun'):
-                    tenancy.select(saved, None if kind == 'aliyun' else kind, tenant_id)
+                elif kind in ('ecs','clb','nat','dms','cloud-dns','waf','codeup','aliyun'):
+                    selected = tenancy.select(saved, None if kind == 'aliyun' else kind, tenant_id)
+                    if kind == 'waf' and not any('waf' in tenancy.sources_for(t) for t in selected):
+                        raise ValueError('WAF 采集需要启用 AccessKey 租户')
                 elif kind == 'jumpserver_asset':
                     if not saved.get('jumpserver',{}).get('value'):
                         raise ValueError('请先保存 JumpServer Cookie')
@@ -2545,6 +2573,8 @@ class Service:
                 self.collection_inputs[identifier] = frozen
                 if kind in ('sync', 'aliyun') or kind in tenancy.CLOUD_SOURCES:
                     selected = tenancy.select(frozen, None if kind in ('sync', 'aliyun') else kind, tenant_id)
+                    if kind == 'waf':
+                        selected = [t for t in selected if 'waf' in tenancy.sources_for(t)]
                     report = read(folder/'version.json')
                     report['cloudPlan'] = [{'tenantId':t['id'],'tenantName':t['name'],'accountId':t.get('accountId',''),'regions':t['regions'],
                                             'sources':tenancy.sources_for(t) if kind in ('sync', 'aliyun') else [kind],
@@ -2575,10 +2605,10 @@ class Service:
         frozen = self.collection_inputs.pop(identifier, None)
         try:
             if kind == 'local_gitlab': raise ValueError('Local GitLab 采集任务已下线')
-            if kind in ('sync', 'codeup', 'ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'aliyun', 'jumpserver', 'devops', 'jumpserver_asset', 'devops_app'):
+            if kind in ('sync', 'codeup', 'ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'waf', 'aliyun', 'jumpserver', 'devops', 'jumpserver_asset', 'devops_app'):
                 self._set_job(job, phase='正在采集数据')
                 current_folder = self.version(read(DATA/'current.json')['id'])
-                if kind in ('codeup', 'ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'aliyun', 'jumpserver', 'devops', 'jumpserver_asset', 'devops_app'):
+                if kind in ('codeup', 'ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'waf', 'aliyun', 'jumpserver', 'devops', 'jumpserver_asset', 'devops_app'):
                     for name in FILES: shutil.copyfile(current_folder/name, folder/name)
                     for name in OPTIONAL_FILES: write(folder/name, read(current_folder/name, OPTIONAL_DEFAULTS[name]))
                     # A source sync must produce fresh data, not accidentally retain the copied snapshot.
@@ -2586,7 +2616,7 @@ class Service:
                         (folder/'base').mkdir(exist_ok=True)
                         for source in (tenancy.CLOUD_SOURCES if kind == 'aliyun' else (kind,)):
                             shutil.copyfile(folder/f'{source}-snapshot.json', folder/'base'/f'{source}-snapshot.json')
-                            if source != 'cloud-dns' or kind != 'aliyun':
+                            if source not in ('cloud-dns', 'waf') or kind != 'aliyun':
                                 (folder/f'{source}-snapshot.json').unlink()
                     with tempfile.TemporaryDirectory(prefix='envscope-input-') as tmp:
                         creds=Path(tmp)/'credentials.json'
@@ -2609,7 +2639,7 @@ class Service:
                     if p.returncode:
                         detail=self.collection_error(folder)
                         raise ValueError(f'{kind} 采集失败：{detail}；当前版本未改变')
-                    if kind in ('clb', 'nat', 'dms', 'cloud-dns') and not read(folder/f'{kind}-snapshot.json', {}).get('available'):
+                    if kind in ('clb', 'nat', 'dms', 'cloud-dns', 'waf') and not read(folder/f'{kind}-snapshot.json', {}).get('available'):
                         raise ValueError(f'缺少本次 {kind.upper()} 采集数据')
                     counts=validate(folder)
                     self._set_job(job, phase='数据校验完成，正在启用新版本')
@@ -2617,6 +2647,7 @@ class Service:
                     previous = read(current_folder/'ecs-snapshot.json')
                     write(folder/'ecs-projects.json', {'projects':previous['projects'],'note':'项目名称目录沿用前版；ECS 实例及项目 ID 本次实时采集'})
                     write(folder/'cloud-dns-snapshot.json', read(current_folder/'cloud-dns-snapshot.json', EMPTY_DNS))
+                    write(folder/'waf-snapshot.json', read(current_folder/'waf-snapshot.json', EMPTY_WAF))
                     with tempfile.TemporaryDirectory(prefix='envscope-input-') as tmp:
                         creds=Path(tmp)/'credentials.json'
                         with self.lock:
@@ -2895,6 +2926,10 @@ class Handler(BaseHTTPRequestHandler):
             except (CatalogInputError, ValueError) as exc: return self.json(400, {'error': str(exc)})
             except CatalogError as exc: return self.json(503, {'error': str(exc)})
             except Exception: return self.json(503, {'error': '部署单元暂不可用，请稍后重试'})
+        if urlsplit(self.path).path == '/api/catalog/business-options':
+            try: return self.json(200, self.server.service.catalog_store.business_options())
+            except CatalogError as exc: return self.json(503, {'error': str(exc)})
+            except Exception: return self.json(503, {'error': '业务分类暂不可用，请稍后重试'})
         if urlsplit(self.path).path == '/api/catalog/jvm-adjustments':
             params = parse_qs(urlsplit(self.path).query)
             try:
@@ -3082,6 +3117,10 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError: return self.json(503, {'error':'人工标签保存失败，请检查数据卷'})
             elif self.path=='/api/catalog/deployment-units/import':
                 return self.json(202, service.start_catalog_sync())
+            elif self.path=='/api/catalog/deployment-units/edit':
+                try: return self.json(200, service.catalog_store.edit_catalog(payload))
+                except CatalogInputError as exc: return self.json(400, {'error': str(exc)})
+                except CatalogError as exc: return self.json(503, {'error': str(exc)})
             elif self.path=='/api/catalog/jvm-adjustments':
                 try:
                     item = service.catalog_store.save_jvm_adjustment(payload)
@@ -3109,7 +3148,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path=='/api/settings/sync':service.start('sync')
             elif self.path.startswith('/api/settings/sync/'):
                 source = self.path.rsplit('/', 1)[-1]
-                if source not in ('ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'aliyun', 'jumpserver', 'devops', 'codeup'): return self.json(404,{'error':'不支持的数据源'})
+                if source not in ('ecs', 'clb', 'nat', 'dms', 'cloud-dns', 'waf', 'aliyun', 'jumpserver', 'devops', 'codeup'): return self.json(404,{'error':'不支持的数据源'})
                 service.start(source, tenant_id=payload.get('tenantId'))
                 return self.json(200, service.status())
             elif self.path=='/api/settings/jumpserver-inspect':

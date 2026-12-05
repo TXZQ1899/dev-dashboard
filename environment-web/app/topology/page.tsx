@@ -7,6 +7,8 @@ import { AlertTriangle, Network, Route, Search } from 'lucide-react';
 import { formatBeijingTime } from '@/lib/datetime';
 import { loadNginxArchive } from '@/lib/nginx-config-cache';
 import { findUpstreamDefinitions, type UpstreamDefinition } from '@/lib/nginx-upstream-config';
+import { directHostnameBackend, httpProxyTarget } from '@/lib/topology/nginx-proxy-target';
+import { visibleRequestPaths } from '@/lib/topology/request-path-display';
 
 type Kind = 'domain' | 'application' | 'host';
 type Mode = 'chain' | 'paths' | 'request' | 'nginx';
@@ -163,6 +165,7 @@ type RequestStep = {
 type RequestNode = NodeRef & {
   identity?: Record<string, unknown>;
   attributes?: Record<string, unknown>;
+  evidence?: Evidence[];
 };
 function nginxRouteFiles(node: RequestNode): string[] {
   const files = node.attributes?.files;
@@ -175,6 +178,14 @@ function NginxRouteFiles({ node }: { node: RequestNode }) {
   return <span> · 配置文件：{files.length ? files.map((file, i) => <span key={file}>{i > 0 ? '、' : ''}<code>{file}</code></span>) : '未记录'}</span>;
 }
 function NginxUpstreamConfig({ route, upstream }: { route: RequestNode | undefined; upstream: RequestNode }) {
+  const backend = directHostnameBackend(route, upstream.attributes?.recordedBackends);
+  const target = backend && httpProxyTarget(route);
+  if (target) {
+    return <div className="mt-1">直接代理目标 <code>{target.scheme}://{target.host}:{target.port}</code></div>;
+  }
+  return <NginxUpstreamArchive route={route} upstream={upstream} />;
+}
+function NginxUpstreamArchive({ route, upstream }: { route: RequestNode | undefined; upstream: RequestNode }) {
   const [state, setState] = useState<{ definitions: UpstreamDefinition[]; message: string }>({ definitions: [], message: '正在读取配置归档' });
   const version = typeof route?.attributes?.configurationVersion === 'string' ? route.attributes.configurationVersion : '';
   const asset = typeof route?.identity?.assetId === 'string' ? route.identity.assetId : '';
@@ -189,7 +200,7 @@ function NginxUpstreamConfig({ route, upstream }: { route: RequestNode | undefin
       loadNginxArchive(version, asset).then(archive => {
         if (cancelled) return;
         const definitions = findUpstreamDefinitions(archive.files ?? [], instance, name);
-        setState({ definitions, message: definitions.length ? '' : '归档中未找到 upstream 定义（可能是直接代理目标）' });
+        setState({ definitions, message: definitions.length ? '' : '归档中未找到 upstream 定义' });
       }).catch(() => { if (!cancelled) setState({ definitions: [], message: '配置归档读取失败' }); });
     }
     return () => { cancelled = true; };
@@ -233,7 +244,7 @@ const PLACEHOLDERS: Record<Kind, string> = {
   application: 'order-service 或应用 ID',
   host: '10.179.1.10 或实例名',
 };
-const TARGETS = ['', 'APPLICATION', 'HOST', 'ENDPOINT', 'DOMAIN', 'DEPLOYMENT', 'NGINX_ROUTE', 'UPSTREAM', 'CLB'];
+const TARGETS = ['', 'APPLICATION', 'HOST', 'ENDPOINT', 'DOMAIN', 'DEPLOYMENT', 'NGINX_ROUTE', 'UPSTREAM', 'CLB', 'WAF', 'WAF_ORIGIN'];
 const DEFAULT_TARGETS: Record<Kind, string> = {
   domain: 'APPLICATION',
   application: 'HOST',
@@ -749,13 +760,26 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
     }
   }
 
-  // Primary path: most steps (furthest progress), then highest confidence.
+  // Prefer PID-backed listening evidence among equally long paths; never remove other candidates.
+  const processEvidenceCount = (path: RequestPath) => {
+    const endpoint = [...path.nodes].reverse().find(node => node.type === 'ENDPOINT');
+    const addresses = endpoint?.attributes?.runtimeAddresses;
+    const ip = endpoint?.identity?.ip;
+    return endpoint && Array.isArray(endpoint.attributes?.runtimePids) &&
+      endpoint.attributes.runtimePids.some(pid => typeof pid === 'number' && pid > 0) &&
+      Array.isArray(addresses) && addresses.some(address => ['*', '0.0.0.0', '::', '[::]', ip].includes(address)) &&
+      endpoint.evidence?.some(e => e.source === 'jumpserver' && e.reference?.includes('inspection.appPorts')) ? 1 : 0;
+  };
   const primary = [...request.paths].sort((a, b) => {
     if (b.steps.length !== a.steps.length) return b.steps.length - a.steps.length;
+    const processDifference = processEvidenceCount(b) - processEvidenceCount(a);
+    if (processDifference) return processDifference;
     const rank: Record<string, number> = { EXACT: 3, INFERRED: 2, AMBIGUOUS: 1, UNKNOWN: 0 };
     return (rank[b.confidence] ?? 0) - (rank[a.confidence] ?? 0);
   })[0];
 
+  const candidatePaths = visibleRequestPaths(request.paths);
+  const hiddenPathCount = request.paths.length - candidatePaths.length;
   const statusLabel = REQUEST_STATUS_LABELS[request.status] ?? request.status;
   const stopNode = primary && !primary.terminalNodeId && primary.stoppedAt ? nodeMap.get(primary.stoppedAt) : null;
 
@@ -789,7 +813,7 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
   const nginxSteps = steps.filter(s => s.resolver === 'NginxResolver');
   const nginxHostStep = nginxSteps.find(s => s.rule === 'nginx:host');
   const nginxRouteSteps = nginxSteps.filter(s => s.rule.startsWith('nginx:route'));
-  const nginxUpstreamStep = nginxSteps.find(s => s.rule === 'nginx:upstream');
+  const nginxUpstreams = steps.flatMap((step, index) => step.rule === 'nginx:upstream' && primary?.nodes[index]?.type === 'UPSTREAM' ? [primary.nodes[index]] : []);
   const nginxBackendStep = nginxSteps.find(s => s.rule === 'nginx:backend' || s.rule === 'nginx:backend-derived');
   const kongStep = steps.find(s => s.resolver === 'KongResolver' && s.rule === 'kong:targets');
   const deploySteps = steps.filter(s => s.resolver === 'DeploymentResolver');
@@ -797,7 +821,7 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
 
   // Key warnings (primary path only, skip noise + already-shown)
   const skipPatterns = ['evidence truncated', 'Step evidence truncated', 'No rule on listener', 'falling back to the default', 'No nginx route on host', 'falling back to port-agnostic', 'equally match host', 'Resolver(s)'];
-  const keyWarnings = [...(primary?.warnings ?? []), ...request.warnings.filter(w => w.includes('Kong'))].filter((w, i, arr) => arr.indexOf(w) === i && !skipPatterns.some(p => w.includes(p)));
+  const keyWarnings = [...(primary?.warnings ?? []), ...request.warnings.filter(w => w.includes('Kong') || w.includes('PrivateZone'))].filter((w, i, arr) => arr.indexOf(w) === i && !skipPatterns.some(p => w.includes(p)));
 
   return (
     <>
@@ -833,15 +857,31 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
             {primary.steps.map((step, index) => {
               const reached = primary.nodes[index];
               if (!reached) return null;
-              const labels: Record<string, string> = { DNSResolver: 'DNS', NatResolver: 'NAT', ClbResolver: 'CLB', NginxResolver: 'Nginx', KongResolver: 'Kong', DeploymentResolver: '部署 / 应用', RepositoryResolver: '代码仓库' };
+              const labels: Record<string, string> = { DNSResolver: 'DNS', WafResolver: 'WAF', NatResolver: 'NAT', ClbResolver: 'CLB', NginxResolver: 'Nginx', KongResolver: 'Kong', DeploymentResolver: '部署 / 应用', RepositoryResolver: '代码仓库' };
               const description = reached.type === 'NGINX_ROUTE'
                 ? `${((reached.identity?.domains as string[]) ?? []).join(', ')} ${str(reached.identity?.uri, '/')} → ${str(reached.identity?.target, '')}`
                 : reached.label ?? reached.id;
               const upstreamRoute = reached.type === 'UPSTREAM' && step.resolver === 'NginxResolver'
-                ? primary.nodes.slice(0, index).reverse().find(node => node.type === 'NGINX_ROUTE' && node.identity?.assetId === reached.identity?.assetId) : undefined;
-              return <li key={`${index}-${reached.id}`}><strong>{labels[step.resolver] ?? step.resolver}</strong> · {description}{reached.type === 'NGINX_ROUTE' && <NginxRouteFiles node={reached}/>} {step.resolver === 'KongResolver' && step.warnings[0] ? `· ${step.warnings[0]}` : ''} ({confidenceLabel(step.confidence)}){reached.type === 'UPSTREAM' && step.resolver === 'NginxResolver' && <NginxUpstreamConfig route={upstreamRoute} upstream={reached}/>}</li>;
+                ? primary.nodes[index - 1] : undefined;
+              const label = step.rule === 'dns:private-record' ? 'DNS · PrivateZone' : labels[step.resolver] ?? step.resolver;
+              return <li key={`${index}-${reached.id}`}><strong>{label}</strong> · {description}{reached.type === 'NGINX_ROUTE' && <NginxRouteFiles node={reached}/>} {step.resolver === 'KongResolver' && step.warnings[0] ? `· ${step.warnings[0]}` : ''} ({confidenceLabel(step.confidence)}){reached.type === 'UPSTREAM' && step.resolver === 'NginxResolver' && <NginxUpstreamConfig route={upstreamRoute} upstream={reached}/>}</li>;
             })}
           </ol>
+        </section>
+      )}
+
+      {candidatePaths.length > 1 && (
+        <section className="panel">
+          <h2>候选路径</h2>
+          {hiddenPathCount > 0 && <p className="settings-hint">已隐藏 {hiddenPathCount} 条被完整应用路径覆盖的重复部分路径；原始查询结果未改变。</p>}
+          <p className="settings-hint">进程监听仅证明采集时端口被监听，不能单独证明流量实际经过该端口或应用归属。</p>
+          <ul className="mt-2 list-disc pl-5 text-sm">
+            {candidatePaths.map(({ path, index }) => {
+              const endpoint = [...path.nodes].reverse().find(node => node.type === 'ENDPOINT');
+              const app = [...path.nodes].reverse().find(node => node.type === 'APPLICATION');
+              return <li key={index}>路径 {index + 1} · {REQUEST_STATUS_LABELS[path.status] ?? path.status} · {endpoint?.label ?? '端点未知'} · {app?.label ?? '应用未确认'} · {processEvidenceCount(path) ? '此端点有进程监听证据' : '此端点无匹配进程监听证据'}</li>;
+            })}
+          </ul>
         </section>
       )}
 
@@ -932,9 +972,9 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
                 ({nginxRouteSteps[0].outputNodeIds.length} 条 route 匹配，{confidenceLabel(nginxRouteSteps[0].confidence)})
               </p>
             )}
-            {nginxUpstreamStep && out0(nginxUpstreamStep) && (
-              <p>upstream {str(out0(nginxUpstreamStep)!.identity?.name)}</p>
-            )}
+            {nginxUpstreams.map((upstream, index) => (
+              <p key={`${upstream.id}-${index}`}>upstream {str(upstream.identity?.name)}</p>
+            ))}
             {nginxRouteSteps.flatMap(s => s.warnings).find(w => w.includes('port-agnostic') || w.includes('falling back to port')) && (
               <p className="text-yellow-600">
                 ⚠ {nginxRouteSteps.flatMap(s => s.warnings).find(w => w.includes('port-agnostic') || w.includes('falling back to port'))}

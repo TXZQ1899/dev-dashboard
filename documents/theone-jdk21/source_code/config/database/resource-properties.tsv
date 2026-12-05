@@ -1,0 +1,34 @@
+resource_type_id	prop_name	default_value	is_valid
+166	artifact_name	app-api-exec.jar	Y
+166	deploy_enabled	false	Y
+166	dp_jenkins_url	http://10.58.9.227:8080	Y
+166	dp_jobname	JDK_21_Jar	Y
+166	health_url		Y
+166	http1.1_port		Y
+166	http_install_url	http://devopspkg.folidaymall.com/install_packages/	Y
+166	jdk_version	JDK21	Y
+166	pkg_repository_server_ip	10.179.2.153	Y
+166	PROP_NAME_FILE_NAME	spring-boot-jdk21-runtime-<version>.tar.gz	Y
+166	runtime_java	/opt/jdk-21/bin/java	Y
+167	artifact_name	phoenix-order-web-exec.jar	Y
+167	deploy_enabled	false	Y
+167	dp_jenkins_url	http://10.58.9.227:8080	Y
+167	dp_jobname	JDK_21_Jar	Y
+167	health_url		Y
+167	http1.1_port		Y
+167	http_install_url	http://devopspkg.folidaymall.com/install_packages/theone-jdk21/phoenix-order/1.0.0/	Y
+167	jdk_version	JDK21	Y
+167	pkg_repository_server_ip	10.179.2.153	Y
+167	PROP_NAME_FILE_NAME	spring-boot-jdk21-runtime-1.0.0.tar.gz	Y
+167	runtime_java	/opt/jdk-21/bin/java	Y
+168	artifact_name	phoenix-order-web-exec.jar	Y
+168	deploy_enabled	false	Y
+168	dp_jenkins_url	http://10.58.9.227:8080	Y
+168	dp_jobname	JDK_21_Jar	Y
+168	health_url		Y
+168	http1.1_port		Y
+168	http_install_url	http://devopspkg.folidaymall.com/install_packages/theone-jdk21/phoenix-order/1.0.0/	Y
+168	jdk_version	JDK21	Y
+168	pkg_repository_server_ip	10.179.2.153	Y
+168	PROP_NAME_FILE_NAME	spring-boot-jdk21-runtime-1.0.0.tar.gz	Y
+168	runtime_java	/opt/jdk-21/bin/java	Y

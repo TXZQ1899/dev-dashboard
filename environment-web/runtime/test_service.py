@@ -914,6 +914,27 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(s.credentials()['aliyun']['value'],'new=private')
         self.assertNotIn('private',json.dumps(restored.status()))
 
+    def test_waf_history_counts_existing_snapshots_without_rewriting_versions(self):
+        folder = self.service.version(self.service.status()['current']['id'])
+        report = s.read(folder/'version.json')
+        report['counts'].pop('wafDomains', None)
+        s.write(folder/'version.json', report)
+        before = (folder/'version.json').read_bytes()
+        s.write(folder/'waf-snapshot.json', {'available': True, 'instances': [{'id': 'a'}, {'id': 'b'}]})
+        status = next(v for v in self.service.status()['versions'] if v['id'] == report['id'])
+        self.assertEqual(status['counts']['wafDomains'], 2)
+        self.assertEqual((folder/'version.json').read_bytes(), before)
+
+    def test_waf_count_distinguishes_zero_missing_and_invalid(self):
+        folder = self.service.version(self.service.status()['current']['id'])
+        path = folder/'waf-snapshot.json'
+        path.unlink(missing_ok=True)
+        self.assertIsNone(s.validate(folder)['wafDomains'])
+        s.write(path, {'available': True, 'instances': []})
+        self.assertEqual(s.validate(folder)['wafDomains'], 0)
+        path.write_text('{')
+        self.assertIsNone(s.waf_domain_count(folder))
+
     def test_legacy_versions_have_no_fabricated_clb(self):
         folder=self.service.version(self.service.status()['current']['id'])
         (folder/'clb-snapshot.json').unlink()

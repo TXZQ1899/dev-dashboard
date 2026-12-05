@@ -57,6 +57,23 @@ class CatalogServiceTests(unittest.TestCase):
         handler.do_POST()
         handler.json.assert_called_once_with(202, {'job': {'status': 'queued'}})
 
+    def test_edit_routes_and_source_environment_guard(self):
+        payload = {'kind': 'instance', 'id': 'x', 'environment': 'TEST', 'role': '主节点'}
+        handler, service = self.handler('POST', '/api/catalog/deployment-units/edit', payload)
+        service.catalog_store.edit_catalog.return_value = {'ok': True}
+        handler.do_POST()
+        service.catalog_store.edit_catalog.assert_called_once_with(payload)
+        handler.json.assert_called_once_with(200, {'ok': True})
+        handler, service = self.handler('POST', '/api/catalog/deployment-units/edit', payload, origin='http://other.invalid')
+        handler.do_POST()
+        handler.json.assert_called_once_with(403, {'error': '请求来源无效'})
+        actual = object.__new__(s.Service)
+        actual.catalog_store = Mock()
+        actual.catalog_store.read.return_value = {'instances': [{'sourceEnvironment': 'TEST', 'environment': 'PRODUCT'}]}
+        with self.assertRaises(ValueError): actual.require_source_environments('unit')
+        actual.catalog_store.read.return_value = {'instances': [{'sourceEnvironment': 'TEST', 'environment': 'TEST'}]}
+        actual.require_source_environments('unit')
+
     def test_environment_check_routes(self):
         handler, service = self.handler('POST', '/api/catalog/environment-check', {'unitId':'unit', 'environment':'PRODUCT'})
         service.start_environment_check.return_value = {'job': {'id':'task'}}

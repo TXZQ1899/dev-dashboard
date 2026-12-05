@@ -163,7 +163,8 @@ export function resolveRequestPathWithIndex(
             ? `Resolver(s) [${invocations.map(item => item.resolver.name).join(', ')}] produced no candidate from node ${branch.current.id}.`
             : `Resolver(s) [${invocations.map(item => item.resolver.name).join(', ')}] produced no entry candidate for host ${query.host}.`,
           invocations.flatMap(item => item.result.warnings ?? []),
-          start ? invocations.map(item => item.result.confidence ?? 'UNKNOWN') : [],
+          invocations.flatMap(item => item.result.confidence === 'AMBIGUOUS'
+            ? ['AMBIGUOUS' as const] : start ? [item.result.confidence ?? 'UNKNOWN'] : []),
         );
       }
       continue;
