@@ -79,10 +79,18 @@ def run_container(script, args):
     return json.loads(proc.stdout)
 
 
-def collect_config(app_id, environment, processes, output):
+def collect_config(app_id, environment, processes):
     profiles=profiles_from(processes)
     encoded=base64.b64encode(json.dumps(profiles).encode()).decode()
     config=run_container('config_bridge.py',[app_id,environment,encoded])
+    if not config['files'] and not config['warnings']:
+        config['warnings'].append('快照中没有可分析的当前环境配置文件')
+    if config['files'] and not profiles:
+        config['warnings'].append('无法从进程参数确认活动 profile，其他目录内的 profile 文件不纳入')
+    return config
+
+
+def export_config_summary(config, output):
     output=Path(output)/('配置脱敏摘要-'+uuid.uuid4().hex[:8]);output.mkdir(parents=True,mode=0o700);output.chmod(0o700)
     for entry in config['files']:
         relative=Path(entry['file'])
@@ -91,11 +99,6 @@ def collect_config(app_id, environment, processes, output):
         summary={'file':entry,'components':[x for x in config['components'] if x['file']==entry['sourcePath']], 'urls':[x for x in config['urls'] if x['file']==entry['sourcePath']]}
         with target.open('x',encoding='utf-8') as f:json.dump(summary,f,ensure_ascii=False,indent=2)
         target.chmod(0o600)
-    config['downloadPath']=str(output)
-    config['warnings'].append('生产配置原文未导出；仅保存脱敏后的端点、URL 和文件摘要')
-    if not profiles:config['warnings'].append('无法从进程参数确认活动 profile，其他目录内的 profile 文件不纳入')
-    if not config['files']:config['warnings'].append('未发现指定环境的已下载配置文件')
-    return config
 
 
 def inspect_dubbo(app_id, environment, snap, config, processes):
@@ -106,6 +109,13 @@ def inspect_dubbo(app_id, environment, snap, config, processes):
             candidate={'host':e['host'],'port':e['port']}
             if candidate not in regs:regs.append(candidate)
         else:unsupported.append(e.get('registryProtocol','UNKNOWN'))
+    if not regs:
+        warnings = ['未确认 Dubbo ZooKeeper 注册中心地址，注册关系未知']
+        if not config.get('files'):
+            warnings.extend(config.get('warnings', []))
+        if unsupported:
+            warnings.append('无法检查的注册中心类型：'+', '.join(sorted(set(unsupported))))
+        return {'status':'UNKNOWN', 'rows':[], 'warnings':warnings}
     observed={}
     for ip,rows in processes.items():
         ports=[]
@@ -122,7 +132,6 @@ def inspect_dubbo(app_id, environment, snap, config, processes):
     if unsupported:
         result['warnings'].append('以下注册中心类型未支持：'+', '.join(sorted(set(unsupported))))
         if result['status']=='COMPLETE':result['status']='PARTIAL'
-    if config.get('dubboEvidence') and not regs: result['warnings'].append('已发现 Dubbo 配置标记，但未能确认受支持的注册中心地址')
     return result
 
 

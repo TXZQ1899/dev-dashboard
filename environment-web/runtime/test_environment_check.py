@@ -19,6 +19,8 @@ class EnvironmentCheckTests(unittest.TestCase):
         self.service.catalog_query = Mock(return_value={'unitType':'APPLICATION', 'unitName':'sample', 'appId':'1', 'activeSnapshot':{'version':self.source, 'matchesCatalog':True}, 'instances':[
             {'id':'i1', 'ip':'192.0.2.1', 'processObservation':{'status':'MATCHED', 'pid':123, 'startedAt':self.process['startedAt']}},
             {'id':'i2', 'ip':'192.0.2.2', 'processObservation':{'status':'NOT_FOUND', 'reason':'无进程'}}]})
+        self.service.catalog_store = Mock()
+        self.service.catalog_store.read.return_value = self.service.catalog_query.return_value
 
     def start(self):
         with patch.object(s.threading.Thread, 'start'): return self.service.start_environment_check(self.payload)['job']
@@ -35,7 +37,17 @@ class EnvironmentCheckTests(unittest.TestCase):
         with patch.object(s.subprocess, 'Popen', return_value=child): self.service.work_environment_check(job['id'])
         state = self.service.environment_check_state(job['id'])
         self.assertEqual(state['job']['status'], 'partial'); self.assertEqual(state['job']['items'][2]['status'], 'partial')
-        self.assertTrue(state['reportReady']); self.assertEqual(self.service.environment_check_report(job['id']).read_bytes(), b'fixture')
+        self.assertTrue(state['reportReady'])
+        path, _ = self.service.environment_check_report(job['id'])
+        self.assertEqual(path.read_bytes(), b'fixture')
+        self.service.environment_check_job['finishedAt'] = '2026-12-07T12:22:34+00:00'
+        self.service.save_environment_check()
+        _, disposition = self.service.environment_check_report(job['id'])
+        self.assertIn('filename="sample-2026-12-07-20-22-34.xlsx"', disposition)
+        self.service.environment_check_job['appName'] = '电子/合同'
+        self.service.save_environment_check()
+        _, disposition = self.service.environment_check_report(job['id'])
+        self.assertIn("filename*=UTF-8''%E7%94%B5%E5%AD%90_%E5%90%88%E5%90%8C-2026-12-07-20-22-34.xlsx", disposition)
         self.assertEqual(state['job']['events'][0]['message'], '开始检查')
         self.assertEqual(state['job']['nodes'][0]['status'], 'complete')
         self.assertEqual((self.data/'checks'/job['id']/'inspection-targets.json').stat().st_mode & 0o777, 0o600)
@@ -46,8 +58,14 @@ class EnvironmentCheckTests(unittest.TestCase):
         with patch.object(s.threading.Thread, 'start'):
             job = self.service.start_environment_check({**self.payload, 'items':['TCP 检查'], 'tcpDuration':30, 'tcpNodeIds':['i1']})['job']
         self.assertEqual(job['nodes'][1]['status'], 'skipped')
+        self.assertEqual(job['nodes'][1]['reason'], '未选择 TCP 巡检')
         self.assertEqual(job['items'][0]['status'], 'skipped')
         self.assertEqual([x['instanceId'] for x in s.read(self.data/'checks'/job['id']/'tcp-targets.json')], ['i1'])
+        self.service.environment_check_job['status'] = 'complete'
+        with patch.object(s.threading.Thread, 'start'):
+            job = self.service.start_environment_check({**self.payload, 'items':['DNS']})['job']
+        self.assertEqual(job['tcpNodeIds'], [])
+        self.assertEqual(s.read(self.data/'checks'/job['id']/'tcp-targets.json'), [])
 
     def test_history_is_scoped_paginated_and_retains_legacy_results(self):
         unit = self.payload['unitId']
@@ -81,6 +99,31 @@ class EnvironmentCheckTests(unittest.TestCase):
         self.assertEqual(result[0]['job']['id'], job['id'])
         self.service.environment_check_job['status'] = 'partial'; self.service.save_environment_check()
         self.assertIsNone(self.service.active_environment_check(self.payload['unitId'], 'PRODUCT')['job'])
+
+    def test_finished_history_uses_current_completion_rules(self):
+        nginx = ['Nginx','PARTIAL','已分析：Nginx 服务器 62 台，828 个配置文件；匹配 Location 0 个']
+        kong = ['Kong网关','PARTIAL','查询 2 个网关（192.0.2.10, 192.0.2.11），匹配 16 条 upstream target']
+        dubbo = ['Dubbo','UNKNOWN','非Dubbo 服务']
+        for identifier, rows, expected in (
+            ('20261207-204430-571574', [nginx, kong, dubbo], 'complete'),
+            ('20261207-205051-315539', [nginx, kong, ['Dubbo','UNKNOWN','应用配置目录缺少快照清单']], 'partial'),
+            ('20261207-205110-571575', [nginx, [*kong[:2], kong[2]+'；第三个网关查询失败'], dubbo], 'partial'),
+        ):
+            folder = self.data/'checks'/identifier
+            report = folder/'inspection'; report.mkdir(parents=True)
+            (report/'巡检结果.xlsx').write_bytes(b'original')
+            s.write(report/'inspection-status.json', {'status':rows})
+            s.write(folder/'environment-job.json', {
+                'id':identifier, 'unitId':self.payload['unitId'], 'environment':'PRODUCT', 'status':'partial', 'results':rows,
+                'items':[{'name':r[0],'status':r[1].lower(),'details':[r]} for r in rows] + [
+                    {'name':'TCP 检查','status':'skipped'}, {'name':'生成 Excel 报告','status':'complete'}],
+            })
+            task = self.service.environment_check_state(identifier)['job']
+            self.assertEqual(task['status'], expected)
+            self.assertEqual(task['items'][0]['status'], 'complete')
+            self.assertEqual(s.read(folder/'environment-job.json')['status'], 'partial')
+        history = self.service.environment_check_history(self.payload['unitId'], 'PRODUCT')
+        self.assertEqual([j['status'] for j in history['jobs']], ['partial', 'partial', 'complete'])
 
     def test_shared_pid_not_reused_and_conflicts_block(self):
         rows = self.service.catalog_query.return_value['instances']; rows[1] = {**rows[0], 'id':'i2'}
@@ -121,6 +164,126 @@ class EnvironmentCheckTests(unittest.TestCase):
         rows = s.read(output/'inspection-status.json')['status']
         self.assertTrue(any(row[0] == 'Nginx' and row[1] == 'SKIPPED' for row in rows))
         self.assertFalse((output/'raw_logs').exists())
+
+    def test_runner_reports_missing_config_manifest_and_finishes_dubbo_stage(self):
+        folder = self.data/'versions'/self.source
+        s.write(folder/'snapshot.json', {'apps':[{'id':'1','name':'demo','envs':{'PRODUCT':[{'ip':'192.0.2.1','port':'8080'}]}}]})
+        (self.data/'application-config'/'demo-1'/'other').mkdir(parents=True)
+        targets = self.data/'targets.json'
+        s.write(targets, [])
+        runtime = Path(__file__).parent
+        config_label = '应用配置与关联组件'
+        for items in ([config_label, 'Dubbo'], ['Dubbo']):
+            with self.subTest(items=items):
+                output = self.data/f'report-{len(items)}'
+                result = subprocess.run(
+                    [sys.executable, str(runtime/'environment_inspection'/'run.py'), '--app-id', '1',
+                     '--environment', 'PRODUCT', '--version', self.source, '--targets', str(targets),
+                     '--items', json.dumps(items), '--output', str(output)],
+                    env=dict(os.environ, ENVSCOPE_DATA=str(self.data), PYTHONPATH=str(runtime)),
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                ended = {e['name']: e['rows'] for e in events if e['event'] == 'stage_end'}
+                self.assertEqual(list(ended), items)
+                rows = {r[0]: r[1:] for r in s.read(output/'inspection-status.json')['status']}
+                if config_label in items:
+                    self.assertEqual(rows[config_label][0], 'UNKNOWN')
+                    self.assertIn('缺少快照清单', rows[config_label][1])
+                else:
+                    self.assertEqual(rows[config_label][0], 'SKIPPED')
+                self.assertEqual(rows['Dubbo'][0], 'UNKNOWN')
+                self.assertIn('未确认 Dubbo ZooKeeper 注册中心地址', rows['Dubbo'][1])
+                self.assertEqual(ended['Dubbo'][0][1:], rows['Dubbo'])
+                self.assertTrue((output/'巡检结果.xlsx').is_file())
+                self.assertFalse((output/'app_configs').exists())
+
+    def test_runner_isolates_config_export_and_dubbo_query_failures(self):
+        runtime = Path(__file__).parent
+        sys.path.insert(0, str(runtime/'environment_inspection'))
+        self.addCleanup(sys.path.remove, str(runtime/'environment_inspection'))
+        import run
+        folder = self.data/'versions'/self.source
+        s.write(folder/'snapshot.json', {'apps':[{'id':'1','name':'demo','envs':{'PRODUCT':[{'ip':'192.0.2.1','port':'8080'}]}}]})
+        targets = self.data/'targets.json'
+        s.write(targets, [])
+        manifest = self.data/'application-config'/'demo-1'/'other'/'manifest.json'
+        s.write(manifest, {'appId':'1','snapshotVersion':self.source,'files':[]})
+        config_file = manifest.parent.parent/'prod'/'repository'/'dubbo.xml'
+        config_file.parent.mkdir(parents=True)
+        config_file.write_text('''<dubbo:registry
+          address="zookeeper://192.0.2.1:2181"/>
+        <!-- <dubbo:service id="commentedOut"/> -->
+        <dubbo:service id="demoProvider" interface="example.Api"/>
+        <dubbo:reference id="demoConsumer" interface="example.Peer"/>
+        ''')
+
+        for export_failure in (True, False):
+            with self.subTest(export_failure=export_failure):
+                output = self.data/('report-export' if export_failure else 'report-registry')
+                argv = ['run.py', '--app-id', '1', '--environment', 'PRODUCT', '--version', self.source,
+                        '--targets', str(targets), '--items', json.dumps(['应用配置与关联组件', 'Dubbo']),
+                        '--output', str(output)]
+                registry = {'status':'PARTIAL', 'rows':[{'role':'PROVIDER'}], 'warnings':[]}
+                failure = subprocess.CalledProcessError(7, ['private-command'], stderr=b'private-stderr')
+                with patch.object(sys, 'argv', argv), patch.dict(os.environ, {'ENVSCOPE_DATA':str(self.data), 'PYTHONPATH':str(runtime)}), \
+                     patch.object(run.os, 'umask'), \
+                     patch.object(run, 'inspect_dubbo', return_value=registry, side_effect=None if export_failure else failure) as inspect, \
+                     patch.object(run, 'export_config_summary', wraps=run.export_config_summary, side_effect=OSError if export_failure else None), \
+                     redirect_stdout(io.StringIO()) as progress:
+                    self.assertEqual(run.main(), 0)
+                inspect.assert_called_once()
+                self.assertTrue(any(c.get('registryProtocol') == 'zookeeper' for c in inspect.call_args.args[3]['components']))
+                rows = [r for r in s.read(output/'inspection-status.json')['status'] if r[0] in ('应用配置与关联组件', 'Dubbo')]
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(rows[0][1], 'PARTIAL')
+                self.assertEqual(rows[1][1], 'PARTIAL' if export_failure else 'FAILED')
+                self.assertIn('脱敏摘要保存失败' if export_failure else '子进程退出码 7', rows[0 if export_failure else 1][2])
+                self.assertTrue(rows[1][2].startswith('Dubbo Provider demoProvider；Dubbo Consumer demoConsumer；注册中心 192.0.2.1:2181'))
+                self.assertNotIn('private-stderr', progress.getvalue())
+
+    def test_dubbo_classifies_explicit_roles_and_registries(self):
+        runtime = Path(__file__).parent
+        sys.path.insert(0, str(runtime/'environment_inspection'))
+        self.addCleanup(sys.path.remove, str(runtime/'environment_inspection'))
+        from config_bridge import scan
+        from run import dubbo_summary
+        root = self.data/'application-config'/'demo-1'
+        s.write(root/'other'/'manifest.json', {'appId':'1','files':[]})
+        config = root/'prod'/'application.yml'
+        config.parent.mkdir()
+        for content, expected in (
+            ('dubbo.registry.address=nacos://registry.example:8848', '非Dubbo 服务'),
+            ('dubbo.provider.name=demo', '非Dubbo 服务'),
+            ('dubbo:\n  registry:\n    address: nacos://registry.example:8848\n  provider:\n    name: demo\n',
+             'Dubbo Provider demo；注册中心 registry.example:8848'),
+            ('dubbo.registry.address=${REGISTRY}\ndubbo.consumer.name=peer',
+             'Dubbo Consumer peer；注册中心 地址未解析'),
+        ):
+            with self.subTest(content=content):
+                config.write_text(content)
+                self.assertEqual(dubbo_summary(scan(self.data, '1', 'PRODUCT', set())), expected)
+
+    def test_non_dubbo_finishes_without_registry_query(self):
+        runtime = Path(__file__).parent
+        folder = self.data/'versions'/self.source
+        s.write(folder/'snapshot.json', {'apps':[{'id':'1','name':'demo','envs':{'PRODUCT':[{'ip':'192.0.2.1','port':'8080'}]}}]})
+        config = self.data/'application-config'/'demo-1'
+        s.write(config/'other'/'manifest.json', {'appId':'1','files':[]})
+        (config/'prod').mkdir()
+        (config/'prod'/'application.properties').write_text('dubbo.registry.address=zookeeper://invalid.example:2181')
+        targets, output = self.data/'targets.json', self.data/'report'
+        s.write(targets, [])
+        result = subprocess.run(
+            [sys.executable, str(runtime/'environment_inspection'/'run.py'), '--app-id','1', '--environment','PRODUCT',
+             '--version',self.source,'--targets',str(targets),'--output',str(output),'--items','["Dubbo"]'],
+            env=dict(os.environ, ENVSCOPE_DATA=str(self.data), PYTHONPATH=str(runtime)), capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertIn({'event':'stage_end','name':'Dubbo','rows':[['Dubbo','COMPLETE','非Dubbo 服务']]}, events)
+        self.assertIn({'event':'log','message':'Dubbo 检查状态：非Dubbo 服务'}, events)
+        self.assertNotIn('开始 Dubbo 注册关系检查', result.stdout)
+        self.assertEqual(s.read(output/'inspection-status.json')['status'][0], ['Dubbo','COMPLETE','非Dubbo 服务'])
 
     def test_tcp_runs_each_of_four_nodes_for_300_seconds(self):
         runtime = Path(__file__).parent
@@ -189,6 +352,7 @@ class EnvironmentCheckTests(unittest.TestCase):
         self.assertTrue(any('Target 1/1' in event for event in events))
         self.assertTrue(any('bad：查询结束' in event for event in events))
         self.assertEqual(result['queried'], 1)
+        self.assertEqual(result['queriedHosts'], ['good'])
         self.assertEqual(result['matches'][0]['services'][0]['routes'][0]['name'], 'route')
         self.assertTrue(any('bad' in warning for warning in result['warnings']))
 
@@ -200,13 +364,16 @@ class EnvironmentCheckTests(unittest.TestCase):
         snap = {'endpoints':[('192.0.2.1','8080')], 'nginxServersScanned':64, 'nginxFilesScanned':823,
                 'nginxErrors':[], 'nginxWarnings':['存在 Nginx 配置采集不完整的资产'],
                 'apiMonitor':{'available':True, 'rows':[]}}
-        self.assertEqual(run.nginx_status(snap), ['Nginx','COMPLETE','已分析：Nginx 服务器 64 台，823 个配置文件；匹配 Location 0 个'])
-        self.assertEqual(run.nginx_status({**snap, 'nginxErrors':['读取失败']})[1], 'PARTIAL')
-        self.assertEqual(run.nginx_status({**snap, 'apiMonitor':{'available':False,'rows':[],'warning':'导出缺失'}})[1], 'UNKNOWN')
-        kong = {'queried':2,'matches':[{}, {}, {}, {}],'warnings':['仅按字面 IP:端口匹配；未核验 Target 健康状态']}
-        self.assertEqual(run.kong_status(kong), ['Kong网关','COMPLETE','查询 2 个网关，匹配 4 条'])
+        self.assertEqual(run.nginx_status(snap, []), ['Nginx','COMPLETE','已分析：Nginx 服务器 64 台，823 个配置文件；匹配 Location 0 个'])
+        self.assertEqual(run.nginx_status({**snap, 'nginxErrors':['读取失败']}, [])[1], 'PARTIAL')
+        self.assertEqual(run.nginx_status({**snap, 'apiMonitor':{'available':False,'rows':[],'warning':'导出缺失'}}, [])[1], 'UNKNOWN')
+        kong = {'queried':2,'queriedHosts':['192.0.2.10','192.0.2.11'],'matches':[{}, {}, {}, {}],
+                'warnings':['仅按字面 IP:端口匹配；未核验 Target 健康状态']}
+        note = '查询 2 个网关（192.0.2.10, 192.0.2.11），匹配 4 条 upstream target'
+        self.assertEqual(run.kong_status(kong), ['Kong网关','COMPLETE',note])
+        self.assertEqual(run.kong_status({**kong,'warnings':['192.0.2.10 使用 Kong 配置缓存（观察时间 now），配置可能已变化']}), ['Kong网关','COMPLETE',note])
         self.assertEqual(run.kong_status({**kong,'warnings':['网关查询失败：URLError']})[1], 'PARTIAL')
-        self.assertEqual(run.kong_status({'queried':0,'matches':[],'warnings':['查询失败']})[1], 'UNKNOWN')
+        self.assertEqual(run.kong_status({'queried':0,'queriedHosts':[],'matches':[],'warnings':['查询失败']})[1], 'UNKNOWN')
 
     def test_kong_preserves_matches_when_other_target_requests_fail(self):
         from urllib.error import URLError
@@ -466,9 +633,27 @@ class EnvironmentCheckTests(unittest.TestCase):
         self.assertTrue(fallback['fallback']); self.assertEqual(fallback['sourceVersion'], self.source)
         self.assertEqual(len(fallback['rows']), 1)
         self.assertFalse(api_evidence.read_backend(self.data,'newer','1',[('192.0.2.1','9999')],{'assets':[]})['rows'])
-        import run
-        row = run.nginx_status({'apiMonitor':fallback,'endpoints':[('192.0.2.1','8080')], 'nginxServersScanned':1, 'nginxFilesScanned':1, 'nginxErrors':[]})
-        self.assertEqual(row[1], 'PARTIAL'); self.assertIn(self.source, row[2])
+        s.write(newer/'snapshot.json', {'apps':[{'id':'1','name':'demo','envs':{'PRODUCT':[{'ip':'192.0.2.1','port':'8080'}]}}]})
+        s.write(newer/'jumpserver-snapshot.json', {'assets':[{'ip':'192.0.2.10','inspection':{'processes':[{'kind':'Nginx'}],'configurationCount':1}}]})
+        targets, output = self.data/'targets.json', self.data/'report'
+        s.write(targets, [])
+        result = subprocess.run(
+            [sys.executable, str(runtime/'environment_inspection'/'run.py'), '--app-id','1', '--environment','PRODUCT',
+             '--version','newer','--targets',str(targets),'--output',str(output),'--items','["Nginx"]'],
+            env=dict(os.environ, ENVSCOPE_DATA=str(self.data), PYTHONPATH=str(runtime)), capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report_status = s.read(output/'inspection-status.json')
+        self.assertEqual(report_status['appName'], 'demo')
+        row = report_status['status'][0]
+        self.assertEqual(row, ['Nginx','COMPLETE','已分析：Nginx 服务器 1 台，1 个配置文件；匹配 Location 1 个'])
+        with zipfile.ZipFile(output/'巡检结果.xlsx') as report:
+            workbook = report.read('xl/workbook.xml').decode()
+            sheet_id = workbook.split('<sheet name="Nginx" sheetId="', 1)[1].split('"', 1)[0]
+            sheet = report.read(f'xl/worksheets/sheet{sheet_id}.xml').decode()
+            self.assertEqual(sheet.count('<row '), 2)
+            self.assertIn('/api/', sheet)
+            self.assertIn('192.0.2.1:8080', sheet)
+            self.assertIn(f'API 监测导出 {self.source}', sheet)
 
 
     def test_kong_log_aggregator_counts_only_path_boundary_and_hides_query(self):

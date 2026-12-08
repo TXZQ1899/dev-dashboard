@@ -88,6 +88,8 @@
 | `publishTimeSource` | `string` | 是 | 发布时间来源说明 |
 | `pushIn` | `PushIn[]` | 是 | PushIn 步骤明细；可为空数组 |
 
+`branch`/`branchSource` 按环境确定：TEST 读取实例配置接口 `/theone-web/ops/instance/config/list` 的 `versionControlName`（来源 `测试实例配置 versionControlName`）；SIMULATION 对 Git 代码库（`defaultContrVersionType` 为 `git`）读取 `/theone-web/ops/app/appVersion` 返回的默认分支，每个应用只查询一次（来源 `仿真发布默认分支 appVersion`），非 Git 代码库不猜测分支（来源 `非 Git 代码库，仿真无分支`）；PRODUCT 仍按约定记录 master（来源 `非测试环境按约定使用 master`）。约定来源仅作展示，配置同步不将其作为分支证据。
+
 ### `PushIn`
 
 | 字段 | 类型 | 必填 | 说明 |
@@ -667,7 +669,9 @@ JumpServer 提权映射支持 `method: sudo-su`，表示已验证 `sudo su` 可�
 
 应用环境巡检通过 `POST /api/catalog/environment-check` 接收 `unitId` 和正式环境，通过 `GET /api/catalog/environment-check?id=...` 返回任务阶段、进度事件和报告就绪状态，`GET /api/catalog/environment-check/download?id=...` 下载 Excel。任务固定当前版本与目录范围，执行配置、Nginx、Kong、DNS、进程/JVM、日志、Dubbo 与逐实例 300 秒 TCP；无法确认唯一资产、PID 或启动时间的实例保留 `unresolved`。事件是受限的程序进度信息，不记录原始终端输出；报告保留错误、未解析条目与覆盖限制。任务、Excel、原始 TCP 报告、脱敏配置摘要和原始日志归档保存于数据卷 `checks/<任务ID>/`，重启时未完成条目标记失败，保留已保存结果。报告中的目标服务器历史资源分析仍为 `UNKNOWN`。
 
-环境巡检的 Nginx 覆盖 JumpServer 同版本全部已采集路由（包括 partial 资产），服务器、具有路由记录的进程实例和配置文件计数分别展示；没有路由记录不证明进程没有路由。入口匹配优先读取同版本 API 监测后端应用导出；不可用时回退到按来源版本创建时间排序的最近可用旧导出，按当前巡检端点匹配并使用导出来源版本的进程分类，报告保留来源版本、生成时间及过期限制，结果标为 PARTIAL；缺失导出、身份未确认或未匹配都不能证明没有实际流量。Kong 配置可来自逐网关 Admin 完整缓存（观察时间随结果保留，可能已变化），或首次缺少缓存时的实时查询。Kong 流量分析仅对该次 Admin 观察中存在匹配所选应用端点的正权重 Target、且该 Upstream 的正权重 Target 均属于所选应用端点、路径与其他服务不重叠的无条件普通 Route 进行统计；逐网关列出参与统计的 Target，未匹配网关不读取日志，查询不完整保留未知；只读取定时任务已提交到数据卷的日志缓存，不重复下载。Excel 展示可解析日志最早和最晚时间、最近完整同步时间及按 API、时间、方法、状态码、Referer 域名的聚合，明确包含 OPTIONS。当前路由无法证明历史路由未变化；活动日志的尾部连续性是 `INFERRED`，须等待归档校验；未解析路径、未确认轮转、缺失或损坏文件均保留限制，不将零命中视为无流量。
+应用配置巡检读取数据卷中该应用的配置快照。没有可用清单或所选环境没有可分析的配置时，结果为 `UNKNOWN`，报告保留具体原因。脱敏摘要写入失败时保留已分析的组件和 URL，并继续用已识别的注册中心证据执行 Dubbo 阶段。Dubbo 阶段独立记录结果。缺少已确认的 ZooKeeper 注册中心地址时，注册关系保持 `UNKNOWN`。
+
+环境巡检的 Nginx 覆盖 JumpServer 同版本全部已采集路由（包括 partial 资产），服务器、具有路由记录的进程实例和配置文件计数分别展示；没有路由记录不证明进程没有路由。入口匹配优先读取同版本 API 监测后端应用导出；不可用时回退到按来源版本创建时间排序的最近可用旧导出，按当前巡检端点匹配并使用导出来源版本的进程分类，报告保留来源版本、生成时间及过期限制；成功分析后标为 COMPLETE；缺失导出、身份未确认或未匹配都不能证明没有实际流量。Kong 配置可来自逐网关 Admin 完整缓存（观察时间随结果保留，可能已变化），或首次缺少缓存时的实时查询。Kong 流量分析仅对该次 Admin 观察中存在匹配所选应用端点的正权重 Target、且该 Upstream 的正权重 Target 均属于所选应用端点、路径与其他服务不重叠的无条件普通 Route 进行统计；逐网关列出参与统计的 Target，未匹配网关不读取日志，查询不完整保留未知；只读取定时任务已提交到数据卷的日志缓存，不重复下载。Excel 展示可解析日志最早和最晚时间、最近完整同步时间及按 API、时间、方法、状态码、Referer 域名的聚合，明确包含 OPTIONS。当前路由无法证明历史路由未变化；活动日志的尾部连续性是 `INFERRED`，须等待归档校验；未解析路径、未确认轮转、缺失或损坏文件均保留限制，不将零命中视为无流量。
 
 Kong 定时同步覆盖已确认的四台生产网关 `10.179.4.220`、`10.179.4.73`、`10.58.16.5`、`10.58.6.145`，通过 JumpServer 分块只读；默认每小时 20/50 分触发，最大单网关 256 KiB/s，网关侧使用低 CPU/I/O 优先级，网络并发为 1。任务配置、状态与断点位于数据卷 `kong-log-schedule/`，缓存位于 `kong-access-logs/PRODUCT/`；Settings 的 `定时任务` 页面展示配置、进度和文件。重启后合并补跑，活动日志按 inode、大小及尾部校验增量同步；轮转旧代次隔离，只有本地归档解压前缀摘要一致才清除隔离。归档需连续两次观察稳定至少 120 秒且未观察到 gzip/pigz 进程，按块校验下载，在容器内验证 gzip 并按北京时间记录日分片。分片先持久提交再删除原始缓存文件；默认保留 2 个自然月，支持 1 或 2 个月，过期分片只清理数据卷。异常格式、无法校验、未确认衔接及活动文件保持原样并报告；活动文件若长期不轮转，可能暂时包含超期数据。原始和分片日志可能包含敏感内容，目录及文件权限为 0700/0600。未完成的一次性轮转任务阻止该网关被定时任务重复接管。
 
@@ -675,7 +679,7 @@ Kong 定时同步覆盖已确认的四台生产网关 `10.179.4.220`、`10.179.4
 
 定时任务下载前使用当前配置的保留期（最多 2 个自然月）过滤：带日期的归档以文件名日期为准，其余归档与活动日志使用修改日期，日期无效则不下载。该文件级日期筛选不能证明文件内所有日志记录均在保留期内；本地分片继续按记录时间执行保留。
 
-巡检的 Nginx「已完成」表示对已采集数据的本轮分析已完成，不表示所有资产的原始采集完整；Kong 网关「已完成」表示配置查询已完成，不表示已核验 Target 健康状态。采集与关联限制保留在 Excel 的核查限制工作表中；读取错误或网关查询失败仍按实际情况标记未完成。
+巡检的 Nginx「已完成」表示对已采集数据的本轮分析已完成，不表示所有资产的原始采集完整；Kong 网关「已完成」表示已读取各网关的完整配置缓存或实时配置；Target 健康状态仍未核验。采集与关联限制保留在 Excel 的核查限制工作表中；读取错误或网关查询失败仍按实际情况标记未完成。
 
 `runtime/kong_rotation_watch.py` 是用户明确要求启动的一次性 Kong 轮转监测工作进程，不属于默认巡检或常驻定时任务。进程每小时通过 JumpServer 检查活动日志身份与新日期归档；确认无 gzip 压缩进程且归档两分钟内未变后，以网关低 CPU/I/O 优先级、最大 256 KiB/s 分块传输，保存断点并在容器内验证 gzip。最终经网关锁写入 `kong-access-logs/PRODUCT/` 并更新缓存清单，状态与临时分块位于数据卷 `checks/kong-rotation-watch/<任务ID>/`。任务状态与文件在重启后保留，但后台进程不会在容器重启后自动恢复，需人工重新启动并核对状态；任务不修改网关文件或轮转配置。
 
@@ -1532,7 +1536,9 @@ Spring Cloud Alibaba 的 `spring.cloud.nacos.config` 支持从无 profile 文档
 
 仓库资源目录内的 `static`、`template`、`templates` 按完整目录名不区分大小写跳过整个目录；Maven 显式资源根位于这些目录下时也不枚举。旧快照不原地修改，成功重新同步时由新结果替换。
 
-Settings 手动任务以当前目录中 PRESENT 的 DevOps 应用及启动时固定的快照为范围，不参与每日采集；非 WAR/JAR 候选及快照或 Codeup 明确判定无权限的仓库标记 `skipped`，无权限跳过项的 `skipReason` 为 `REPOSITORY_FORBIDDEN`。未找到或不可见的仓库、缺失地址及未能唯一定位的 Maven 模块分别报告，不能当作无权限或不存在的确定结论。数据卷 `application-config/<安全化应用名>-<ID>/{dev,test,uat,prod,other}/` 保存仓库原文和 Nacos 原文，文件权限 0600；任务进度及各应用结果保存在 `application-config-job.json`。原文可包含凭据，应保护卷及备份。
+Settings 手动任务以当前目录中 PRESENT 的 DevOps 应用及启动时固定的快照为范围，不参与每日采集；同步通过 Codeup 绑定租户的 AccessKey 与云效企业 ID 签名调用云效 OpenAPI，以当前凭据的响应确认仓库权限。非 WAR/JAR 候选及 Codeup 明确判定无权限的仓库标记 `skipped`，无权限跳过项的 `skipReason` 为 `REPOSITORY_FORBIDDEN`。未找到或不可见的仓库、缺失地址及未能唯一定位的 Maven 模块分别报告，不能当作无权限或不存在的确定结论。数据卷 `application-config/<安全化应用名>-<ID>/{dev,test,uat,prod,other}/` 保存仓库原文和 Nacos 原文，文件权限 0600；任务进度及各应用结果保存在 `application-config-job.json`。原文可包含凭据，应保护卷及备份。
+
+同步先按环境解析部署仓库及分支，再在选中的同一分支上读取根 POM、模块 POM、资源目录和文件。测试使用部署实例配置分支，生产优先使用明确的部署分支；当部署记录只含约定的 `master` 时，生产可使用线上版本号内与同仓库已声明分支一致的分支。冲突或无法确认的环境单独报告。没有部署记录的应用继续按应用声明分支同步，缺少声明时沿用默认分支。相同仓库和分支合并读取；不同来源的文件独立保存，清单记录各环境的分支、模块和文件适用环境。巡检按清单的环境范围读取配置，旧清单沿用原分组规则。
 
 按 POM 的 `finalName`、应用名加 `-exec`，以及仅由本 POM 直接声明的 artifactId / parent artifactId 可解析的表达式匹配，无 `finalName` 匹配时回退为含 POM 的模块目录名与应用名精确匹配，可去除末尾的 `（废弃）`、`(废弃)` 或 `-废弃` 标记；匹配依据记录在 `moduleMatchBasis`，打包类型及唯一性仍需成立。模块显式 `build.resources` 的目录和可解析 include/exclude 优先于 Maven 默认资源目录，构建期 filtering 未执行并在 `notes` 留证。Spring Nacos 配置使用相应 profile 文档中的应用名和明确声明的 Data ID，不跨 profile 合并配置；自动推导的 Data ID 返回 404 记录在 `missingCandidates`，同 profile 有其他推导配置成功时不单独构成 `partial`。明确声明的 Data ID 读取失败、全部推导候选均未找到、无法解析和连接失败仍保留警告。仓库文件和 Nacos 文件不证明当前运行实例的实际生效配置。
 
@@ -1542,7 +1548,7 @@ properties 文件中的 `nacos.config.ext-config[n].data-id` 等索引扩展项�
 
 `POST /api/settings/application-config-sync` 的 `retryFailed: true` 以原任务范围为边界保留 `ready` 结果，重试 `partial`、`failed`、`skipped` 和未处理项，并保留用户排除的应用为 `skipped` / `USER_EXCLUDED`；重试使用启动时当前快照，保留项的 `snapshotVersion` 不变。原范围无法安全还原时拒绝，不扩大范围。`application-config-exclusions.json` 是卷内用户管理的应用 ID 清单，`GET/POST /api/settings/application-config-exclusions` 查询、按旧结果的仓库未找到或不可见、非 Codeup HTTPS、仓库匹配数量为 0、仓库地址缺失和已跳过类别标记或撤销；每次批量任务启动固定排除 ID，运行中修改仅影响后续任务，不覆盖单应用手动刷新。`USER_EXCLUDED` 是用户选择而非仓库不存在或无权限的证据。
 
-全量配置同步的详细日志在数据卷 `application-config-job.log`（轮转文件 `.1`），以有限长度 JSON 行保存阶段、请求开始及结束、应用 ID、可安全显示的仓库相对路径、分页、条目数和耗时；不保存 Cookie、URL、配置原文或 Nacos 连接参数。单文件最多 1 MiB，仅保留一个轮转文件，`GET /api/settings/application-config-sync/log` 仅读取当前日志尾部最多 250 条并标明截断。新全量任务重置日志，续传保留；日志写入失败不应中断同步，并在任务状态中报告。
+全量配置同步的详细日志在数据卷 `application-config-job.log`（轮转文件 `.1`），以有限长度 JSON 行保存阶段、请求开始及结束、应用 ID、可安全显示的仓库相对路径、条目数和耗时；不保存访问凭据、URL、配置原文或 Nacos 连接参数。单文件最多 1 MiB，仅保留一个轮转文件，`GET /api/settings/application-config-sync/log` 仅读取当前日志尾部最多 250 条并标明截断。新全量任务重置日志，续传保留；日志写入失败不应中断同步，并在任务状态中报告。
 
 入口为「部署单元」菜单（`/deployment-units`）。数据来自当前已完成版本 `versions/<id>/snapshot.json`，不改变该文件的任何定义。MySQL 8.4 库默认 `envscope`；迁移文件为 `environment-web/runtime/migrations/001_deployment_catalog.sql`，使用 `catalog_schema_migration` 记录迁移校验和。MySQL 数据保存在独立的 `envscope-mysql` 卷。
 
@@ -1798,9 +1804,15 @@ API 监测优先展示激活版本的可用 Nginx 导出；缺失或损坏时使
 
 环境巡检的 `apiTrafficDays` 接受 1、2、3、7、14、21、30，默认 1。范围以巡检分析时北京时间自然日计算，包含当天，1 个月按 30 天；任务与报告保留请求日期范围。仅读取该范围内已提交的日分片和活动日志，活动日志逐行按时间过滤；尚未分片的原始归档不扫描并报告覆盖缺口，未命中不能证明无流量。日分片按来源摘要隔离，同名归档身份变化时同步停止并保留既有分片；现有 1 或 2 个月保留期仍适用。
 
-### 环境巡检历史
+### 环境巡检报告与历史
 
-`GET /api/catalog/environment-check?history=1&unitId=<部署单元>&environment=<正式环境>&before=<可选任务ID>` 按相同单元和环境倒序读取数据卷 `checks/<任务ID>/environment-job.json`，每页最多 20 条，以 `nextCursor` 继续；历史可跨来源快照版本。列表只返回任务摘要和 Excel 是否可下载，不读取原始日志或 TCP 报告。缺少或损坏的记录跳过，失败、中断及未生成报告的任务仍保留状态；旧任务缺少 `selectedItems` 时从巡检项状态还原。查看详情和下载复用既有按 ID 接口，历史数据不因新巡检而覆盖。
+Excel 下载名使用 `<应用名>-YYYY-MM-DD-HH-mm-ss.xlsx`，时间取任务完成时的北京时间。历史任务缺少来源应用名时使用任务保存的部署单元名称。
+
+Excel 的 `Nginx` 表同时展示快照路由和由 API 监测后端导出匹配到当前端点的入口。同一入口的多个导出后端汇为一行，原始匹配明细仍可在 `API监测入口` 表查阅。旧导出版本与时间、Kong 配置缓存观察时间分别保留在对应的核查限制表。Kong 巡检说明列出已完整查询的网关 IP 和匹配的 Upstream Target 数。
+
+Dubbo 说明依据已分析的应用配置，只有同时识别到注册中心配置和显式 Provider 或 Consumer 声明时才展示对应角色、名称与已解析的注册中心端点，否则将该配置核查标记为「已完成」，说明与巡检日志显示「非Dubbo 服务」，并跳过注册中心查询。未取得可分析的配置时保留未知原因。配置声明与 ZooKeeper 注册查询结果分别记录，配置中的名称不作为运行时注册证据。
+
+`GET /api/catalog/environment-check?history=1&unitId=<部署单元>&environment=<正式环境>&before=<可选任务ID>` 按相同单元和环境倒序读取数据卷 `checks/<任务ID>/environment-job.json`，每页最多 20 条，以 `nextCursor` 继续；历史可跨来源快照版本。列表只返回任务摘要和 Excel 是否可下载，不读取原始日志或 TCP 报告。缺少或损坏的记录跳过，失败、中断及未生成报告的任务仍保留状态；旧任务缺少 `selectedItems` 时从巡检项状态还原。查看详情和下载复用既有按 ID 接口，历史数据不因新巡检而覆盖。历史列表和详情按当前规则显示有明确完成证据的旧任务状态，已归档的 Excel 和运行日志保留原始结果。
 
 
 ### WAF 2.0 每日采集

@@ -134,7 +134,7 @@ def save_cache(environment, host, config):
 
 def scan_kong(environment, endpoints, opener=urlopen, progress=lambda _:None, *, force_refresh=False, only_host=None, use_cache=None):
     wanted = {f'{ip}:{port}' for ip, port in endpoints}
-    result = {'matches':[], 'queried':0, 'partial':0, 'warnings':[]}
+    result = {'matches':[], 'queried':0, 'queriedHosts':[], 'partial':0, 'warnings':[]}
     if not wanted and not force_refresh:
         result['warnings'].append('应用端点不可用')
         return result
@@ -148,6 +148,7 @@ def scan_kong(environment, endpoints, opener=urlopen, progress=lambda _:None, *,
             cached = read_cache(environment,host) if use_cache and not force_refresh else None
             if cached:
                 match_config(host,wanted,result,cached['config']); result['queried'] += 1
+                result['queriedHosts'].append(host)
                 result['warnings'].append(f'{host} 使用 Kong 配置缓存（观察时间 {cached["observedAt"]}），配置可能已变化')
                 progress(f'{host}：使用 Kong 配置缓存，观察时间 {cached["observedAt"]}')
                 continue
@@ -174,14 +175,17 @@ def scan_kong(environment, endpoints, opener=urlopen, progress=lambda _:None, *,
                     progress('%s：JumpServer 查询失败（%s）' % (host, type(exc).__name__))
                     continue
             try:
+                queried_before = result['queried']
                 before = len(result['matches']); warnings_before = len(result['warnings'])
                 config = scan_gateway(host,gateway_opener,wanted,result,progress)
                 if config is not None and use_cache:
                     cached = save_cache(environment,host,config)
                     progress(f'{host}：已保存配置缓存，观察时间 {cached["observedAt"]}')
                 progress('%s：查询结束%s，匹配 %d 条 Target' % (host, '（存在查询失败）' if len(result['warnings']) > warnings_before else '', len(result['matches']) - before))
+                if config is not None:
+                    result['queriedHosts'].append(host)
             except Exception as exc:
-                result['queried'] = max(0, result['queried'] - 1)
+                result['queried'] = queried_before
                 result['warnings'].append(f'{host} 查询失败：{type(exc).__name__}')
                 progress('%s：查询失败（%s）' % (host, type(exc).__name__))
             finally:

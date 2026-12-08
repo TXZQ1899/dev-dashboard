@@ -206,7 +206,7 @@ def spring_extension_configs(document, profile, fields):
 
 
 def business_declarations(content):
-    """Extract literal business Data IDs and retain an unknown group as empty."""
+    """Extract literal business Data IDs; an undeclared group defaults to DEFAULT_GROUP."""
     values, indent = {}, None
     for line in content.splitlines():
         if re.match(r'^ *\t', line):
@@ -236,7 +236,8 @@ def business_declarations(content):
         values[key] = value
     if values.get('enabled', '').lower() == 'false' or 'dataId' not in values:
         return [], []
-    address, group, namespace = values.get('nacosUrl', ''), values.get('group', ''), values.get('namespace', '')
+    address, group, namespace = (values.get('nacosUrl', ''), values.get('group', '') or 'DEFAULT_GROUP',
+                                 values.get('namespace', ''))
     ids = [item.strip() for item in values['dataId'].split(',')]
     resolved, warnings = [], []
     for data_id in ids:
@@ -297,6 +298,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def is_timeout(error):
+    """Connect timeouts surface as URLError(reason=TimeoutError); read ones as TimeoutError."""
+    return isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError)
+
+
 def client(config):
     address = config['address']
     if ',' in address or any(c in address for c in '\r\n\t '):
@@ -323,40 +329,10 @@ def client(config):
         return opener, base, token
     except HTTPError as error:
         raise ValueError('Nacos 认证失败（HTTP '+str(error.code)+'）') from None
-    except (URLError, TimeoutError, OSError, KeyError, ValueError):
+    except (URLError, TimeoutError, OSError, KeyError, ValueError) as error:
+        if is_timeout(error):
+            raise ValueError('Nacos 连接超时') from None
         raise ValueError('Nacos 连接或认证失败') from None
-
-
-def resolve_group(config):
-    if config['group']:
-        return config
-    if '*' in config['dataId']:
-        raise ValueError('Nacos Data ID 含通配符，无法安全查询 Group')
-    opener, base, token = client(config)
-    params = {'search':'blur', 'dataId':config['dataId'], 'group':'*',
-              'tenant':config['namespace'], 'pageNo':1, 'pageSize':100}
-    if token: params['accessToken'] = token
-    try:
-        with opener.open(base+'/v1/cs/configs?'+urlencode(params), timeout=5) as response:
-            raw = response.read(MAX_CONTENT+1)
-        if len(raw) > MAX_CONTENT: raise ValueError('响应过大')
-        result = json.loads(raw)
-        items, total = result['pageItems'], result['totalCount']
-        if not isinstance(items, list) or not isinstance(total, int) or total != len(items) or total > 100:
-            raise ValueError('查询结果不完整')
-        groups = {item.get('group') for item in items if isinstance(item, dict)
-                  and item.get('dataId') == config['dataId']
-                  and item.get('tenant', config['namespace']) == config['namespace']
-                  and isinstance(item.get('group'), str) and item['group']}
-        if len(groups) != 1:
-            raise ValueError('未找到唯一 Group（匹配 '+str(len(groups))+' 个）')
-        return {**config, 'group':next(iter(groups))}
-    except HTTPError as error:
-        raise ValueError('Nacos Group 查询失败（HTTP '+str(error.code)+'）') from None
-    except (URLError, TimeoutError, OSError, KeyError, TypeError, ValueError) as error:
-        if isinstance(error, ValueError) and str(error).startswith('未找到唯一 Group'):
-            raise
-        raise ValueError('Nacos Group 查询失败或结果不完整') from None
 
 
 def fetch(config):
@@ -377,6 +353,8 @@ def fetch(config):
     except (URLError, TimeoutError, OSError, UnicodeError, KeyError, ValueError) as error:
         if isinstance(error, ValueError) and str(error) == 'Nacos 配置超过 256 KiB，未保存':
             raise
+        if is_timeout(error):
+            raise ValueError('Nacos 连接超时') from None
         raise ValueError('Nacos 连接、认证或响应解析失败') from None
 
 
@@ -428,8 +406,6 @@ def collect_nacos(terminal, process, catalogue, folder, snapshot_folder=None):
                     break
                 attempted.add(requested)
                 try:
-                    inferred_group = not config['group']
-                    config = resolve_group(config)
                     identity = tuple(config[k] for k in ('address', 'namespace', 'group', 'dataId'))
                     if identity in seen: continue
                     seen.add(identity)
@@ -440,8 +416,6 @@ def collect_nacos(terminal, process, catalogue, folder, snapshot_folder=None):
                         'kind':'config', 'source':'nacos', 'storageName':path.name, 'path':label,
                         'root':'Nacos', 'size':len(content), 'modifiedAt':int(time.time()), 'snapshotObservedAt':check.now()})
                     catalogue['warnings'].append('Nacos 配置来自 '+entry['path']+' 的声明；未确认该 profile 实际生效')
-                    if inferred_group:
-                        catalogue['warnings'].append('Nacos Group 在可查询范围内唯一匹配；未确认应用实际使用该 Group：'+config['dataId'])
                 except ValueError as error:
                     catalogue['warnings'].append('Nacos 配置读取失败：'+entry['path']+' / '+config['dataId']+'；'+str(error))
                 except OSError:

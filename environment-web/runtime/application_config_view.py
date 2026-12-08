@@ -75,8 +75,10 @@ def detail(data, app_id, file_id=None):
         files.append({'id': token, 'group': PurePosixPath(item['file']).parts[0],
                       'source': item.get('source', ''), 'path': item.get('path') or item.get('dataId') or item['file'],
                       'file': item['file'], 'size': path.stat().st_size,
-                      'namespace': item.get('namespace', ''), 'nacosGroup': item.get('group', ''), 'profile': item.get('profile', '')})
+                      'namespace': item.get('namespace', ''), 'nacosGroup': item.get('group', ''), 'profile': item.get('profile', ''),
+                      'branch': item.get('branch', ''), 'environments': item.get('environments', [])})
     return {'appId': app_id, 'name': manifest.get('name', ''), 'status': manifest.get('status', ''),
             'snapshotVersion': manifest.get('snapshotVersion', ''), 'branch': manifest.get('branch', ''),
+            'environmentSources': manifest.get('environmentSources', {}),
             'module': manifest.get('module', ''), 'modifiedAt': modified,
             'warnings': manifest.get('warnings', []), 'notes': manifest.get('notes', []), 'files': files}

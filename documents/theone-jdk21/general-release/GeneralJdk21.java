@@ -145,24 +145,48 @@ public final class GeneralJdk21 {
     }
 
     static JSONObject deploymentCheck(String url, String ref, String pom, Long appId) {
-        return check(url,ref,pom,appId,true,true,false);
+        return registeredDeployment(url,ref,pom,appId,"--register-simulation");
     }
 
     static JSONObject testDeploymentCheck(String url, String ref, String pom, Long appId) {
-        return check(url,ref,pom,appId,true,true,true);
+        return registeredDeployment(url,ref,pom,appId,"--register-test-deployment");
+    }
+
+    private static JSONObject registeredDeployment(String url,String ref,String pom,Long appId,String mode) {
+        JSONObject spec=registrationSpec(url,ref,pom,appId);
+        if (spec==null) return null;
+        JSONObject result=runValidator(spec,mode);
+        String status=result==null ? "" : result.getString("result");
+        String error=registrationProblem(status);
+        if (error!=null) throw new IllegalArgumentException(error);
+        return result;
     }
 
     static String registerTestArtifact(OpsAppInstanceConfig instance,Long appId) {
-        JSONObject spec=sourceSpec(instance.getVersionControlUrl(),instance.getVersionControlName(),instance.getRootPom(),appId);
+        JSONObject spec=registrationSpec(instance.getVersionControlUrl(),instance.getVersionControlName(),instance.getRootPom(),appId);
         if (spec==null) return "无法确认 JDK 21 测试实例的仓库或分支";
-        JSONObject result=runValidator(spec,true);
+        JSONObject result=runValidator(spec,"--register-test");
         String status=result==null ? "UNCONFIRMED" : result.getString("result");
         if ("REGISTERED".equals(status) || "ALREADY_REGISTERED".equals(status)) return null;
-        if ("PROFILE_MISSING".equals(status)) return "此应用和仓库缺少可复用的 Jenkins 制品配置，请核对仓库、分支和制品路径";
-        if ("REGISTRATION_CONFLICT".equals(status)) return "该分支的 Jenkins 制品登记冲突，请核对制品配置";
-        if ("ARTIFACT_UNCONFIRMED".equals(status)) return "所选分支的 POM 无法确认已配置的 Jenkins 可执行 JAR 路径";
+        String error=registrationProblem(status);
+        if (error!=null) return error;
         if ("PACKAGING_MISMATCH".equals(status) || "MISMATCH".equals(status)) return "所选分支已变更，请重新校验 JDK 21 和 JAR 包型";
         return "Jenkins 制品登记未完成，请重试保存";
+    }
+
+    private static String registrationProblem(String status) {
+        if ("REGISTRATION_CONFLICT".equals(status)) return "该仓库的 Jenkins 制品登记存在冲突，请核对分支和制品路径";
+        if ("ARTIFACT_UNCONFIRMED".equals(status)) return "无法从所选分支的 POM 确认唯一的 Jenkins 可执行 JAR";
+        return null;
+    }
+
+    private static JSONObject registrationSpec(String url,String ref,String pom,Long appId) {
+        JSONObject spec=sourceSpec(url,ref,pom,appId);
+        if (spec==null) return null;
+        OpsAppEntity app=findApp(appId);
+        if (app==null) return null;
+        spec.put("appName",app.getAppName());
+        return spec;
     }
 
     private static JSONObject check(String url,String ref,String pom,Long appId,boolean requireJar,boolean jdk21,boolean test) {
@@ -171,7 +195,7 @@ public final class GeneralJdk21 {
         if (requireJar) spec.put("requireJar",true);
         if (!jdk21) spec.put("checkJdk21",false);
         if (test) spec.put("testCatalog",true);
-        return runValidator(spec,false);
+        return runValidator(spec,null);
     }
 
     private static JSONObject sourceSpec(String url,String ref,String pom,Long appId) {
@@ -185,14 +209,14 @@ public final class GeneralJdk21 {
         return spec;
     }
 
-    private static JSONObject runValidator(JSONObject spec,boolean register) {
+    private static JSONObject runValidator(JSONObject spec,String registration) {
         String argument=DatatypeConverter.printBase64Binary(spec.toJSONString().getBytes(UTF8))
                 .replace('+','-').replace('/','_');
         try {
             ScriptRequest data=new ScriptRequest();
             data.setTgt(HOST);
             String validator="/usr/bin/python3 -I /etc/jenkins/theone-validate-pom.py ";
-            data.setCmd(register ? validator+"--register-test "+argument : "/sbin/runuser -u jenkins -- "+validator+argument);
+            data.setCmd(registration==null ? "/sbin/runuser -u jenkins -- "+validator+argument : validator+registration+" "+argument);
             RequestBody<ScriptRequest> request=new RequestBody<ScriptRequest>();
             request.setData(data);
             ResponseBody<Map<String,ScriptResult>> response=SpringUtil.getBean(IApiSaltService.class).executeCommand(request);

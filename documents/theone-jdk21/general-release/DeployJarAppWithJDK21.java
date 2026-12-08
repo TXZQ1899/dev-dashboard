@@ -108,7 +108,7 @@ public final class DeployJarAppWithJDK21 {
         String sha = Jdk21Simulation.string(release, "sha256");
         if (lifecycle) {
             return productLifecycle(planType, action, release, salt, runner, target, execution,
-                    resource, props, vm, log);
+                    resource, props, vm, log, app);
         }
         switch ((int) action) {
             case 20:
@@ -137,10 +137,10 @@ public final class DeployJarAppWithJDK21 {
                                 + Jdk21Product.number(release, "version_id") + " " + quote(code) + " " + quote(sha) + " " + port,
                         execution, resource, "product-sync", props, vm, log);
                 remote(salt, runner, "pre-cutover " + target, props, vm, log);
-                return productKong(release, vm, "check") + "，生产制品和 prod 启动配置已就绪";
+                return productKong(release, vm, app, "check", true) + "，生产制品和 prod 启动配置已就绪";
             case 25:
                 remote(salt, runner, "pre-cutover " + target, props, vm, log);
-                return productKong(release, vm, "pull-out");
+                return productKong(release, vm, app, "pull-out", true);
             case 4:
                 return background(salt, runner, "stop " + target, execution, resource, "stop", props, vm, log);
             case 3:
@@ -150,9 +150,9 @@ public final class DeployJarAppWithJDK21 {
                     try {
                         require(remote(salt, runner, "product-rollback-verified " + target, props, vm, log)
                                 .contains("JDK21_TARGET_VERIFIED"), "回滚版本健康检查未通过");
-                        log.appendStrongFont(productKong(release, vm, "push-in") + "，已恢复原 JDK 21 生产版本的流量。请重新提交发布");
+                        log.appendStrongFont(productKong(release, vm, app, "push-in", false) + "，已恢复原 JDK 21 生产版本。请重新提交发布");
                     } catch (RuntimeException rollback) {
-                        throw new IllegalArgumentException(failure.getMessage() + "；未确认旧版本恢复挂流，请检查节点状态", failure);
+                        throw new IllegalArgumentException(failure.getMessage() + "。未确认旧版本恢复，请检查节点状态", failure);
                     }
                     throw failure;
                 }
@@ -160,9 +160,9 @@ public final class DeployJarAppWithJDK21 {
                 return verifyProduct(salt, runner, target, props, vm, log);
             case 24:
                 verifyProduct(salt, runner, target, props, vm, log);
-                String restored = productKong(release, vm, "push-in");
+                String restored = productKong(release, vm, app, "push-in", true);
                 require(remote(salt, runner, "finish " + target, props, vm, log).contains("JDK21_TARGET_VERIFIED"),
-                        "生产挂流后的健康检查未通过");
+                        "生产发布完成前的健康检查未通过");
                 Jdk21Product.published(db, release, vm.getId());
                 return restored + "；JDK 21 / prod " + code + " 发布完成";
             default: throw new IllegalArgumentException("无效的 JDK 21 生产动作");
@@ -170,18 +170,22 @@ public final class DeployJarAppWithJDK21 {
     }
 
     static String productInstallArguments(String target, Long port, String webName, List<String> properties) {
-        String context = GeneralJdk21.value(webName, "").trim().replaceFirst("/$", "");
-        require(context.matches("(?:/[A-Za-z0-9_.-]+)*"), "生产应用的访问路径无效");
         StringBuilder command = new StringBuilder("install ").append(target).append(' ').append(port)
-                .append(' ').append(quote(context));
+                .append(' ').append(quote(productContext(webName)));
         for (String value : properties) command.append(' ').append(quote(value));
         return command.toString();
+    }
+
+    private static String productContext(String webName) {
+        String context = GeneralJdk21.value(webName, "").trim().replaceFirst("/$", "");
+        require(context.matches("(?:/[A-Za-z0-9_.-]+)*"), "生产应用的访问路径无效");
+        return context;
     }
 
     private static String productLifecycle(String plan, long action, Map<String, Object> release,
                                            SaltExecScriptExecutor salt, String runner, String target,
                                            long execution, long resource, Map<String, String> props, ToVm vm,
-                                           SceneResourceActionLogFileAppender log) throws InterruptedException {
+                                           SceneResourceActionLogFileAppender log, OpsAppEntity app) throws InterruptedException {
         boolean restart = Jdk21Product.RESTART.equals(plan);
         require(restart || Jdk21Product.STOP.equals(plan), "无效的生产启停计划");
         String sha = Jdk21Simulation.string(release, "sha256");
@@ -190,7 +194,7 @@ public final class DeployJarAppWithJDK21 {
                 + " " + sha + " " + Jdk21Product.number(release, "port") + (restart ? " restart" : " stop"), props, vm, log);
         switch ((int) action) {
             case 25:
-                return productKong(release, vm, "pull-out");
+                return productKong(release, vm, app, "pull-out", false);
             case 4:
                 return background(salt, runner, (restart ? "restart-stop " : "stop-current ") + target,
                         execution, resource, "stop", props, vm, log);
@@ -201,9 +205,9 @@ public final class DeployJarAppWithJDK21 {
                 require(restart, "当前计划不能挂回生产流量");
                 require(remote(salt, runner, "restart-verify " + target, props, vm, log).contains("JDK21_TARGET_VERIFIED"),
                         "生产实例重启后的健康检查未通过");
-                String restored = productKong(release, vm, "push-in");
+                String restored = productKong(release, vm, app, "push-in", false);
                 require(remote(salt, runner, "restart-finish " + target, props, vm, log).contains("JDK21_TARGET_VERIFIED"),
-                        "生产实例挂流后的健康检查未通过");
+                        "生产实例重启完成前的健康检查未通过");
                 return restored + "；当前 JDK 21 版本已重启";
             default:
                 throw new IllegalArgumentException("无效的 JDK 21 生产启停动作");
@@ -217,10 +221,18 @@ public final class DeployJarAppWithJDK21 {
         return "生产实例 JDK 21、制品和健康检查均已通过";
     }
 
-    private static String productKong(Map<String, Object> release, ToVm vm, String action) {
-        return Jdk21TestKong.production().updateProduction(
-                Jdk21Product.upstreams(Jdk21Simulation.string(release, "kong_upstreams")),
-                vm.getIp(), Jdk21Product.number(release, "port").intValue(), action);
+    private static String productKong(Map<String, Object> release, ToVm vm, OpsAppEntity app, String action,
+                                      boolean provision) {
+        String config = Jdk21Simulation.string(release, "kong_upstreams");
+        if (Jdk21Product.KONG_NONE.equals(config)) return "生产实例已配置为跳过 Kong";
+        Jdk21TestKong kong = Jdk21TestKong.production();
+        int port = Jdk21Product.number(release, "port").intValue();
+        if (config.startsWith(Jdk21Product.KONG_CREATE)) {
+            String context = productContext(app.getWebName());
+            return kong.updateManagedProduction(app.getAppName(), context.isEmpty() ? "/" : context,
+                    Jdk21Product.kongRoutePath(config), vm.getIp(), port, action, provision);
+        }
+        return kong.updateProduction(Jdk21Product.upstreams(config), vm.getIp(), port, action);
     }
 
     private static String deploy(Map<String, String> props, ToVm vm, SceneResourceActionLogFileAppender log)
@@ -261,7 +273,7 @@ public final class DeployJarAppWithJDK21 {
         Path receipt = LOGS.resolve(Long.toString(executionId)).resolve(Long.toString(resourceId)).resolve("jdk21-artifact.json");
 
         switch ((int) action) {
-            case 1: return remote(salt, runner, "install " + appArg, props, vm, log);
+            case 1: return remote(salt, runner, nonProductionInstallArguments(app, "", ""), props, vm, log);
             case 8: return remote(salt, runner, "flume " + target, props, vm, log);
             case 19: return remote(salt, runner, "anchor " + target, props, vm, log);
             case 5: return remote(salt, runner, "configuration " + target, props, vm, log);
@@ -335,7 +347,7 @@ public final class DeployJarAppWithJDK21 {
         String repository = Jdk21Simulation.string(record, "repository"), pom = Jdk21Simulation.string(record, "pom");
         String ref = source.getString("ref");
         switch ((int) action) {
-            case 1: return remote(salt, runner, "install " + quote(appName), props, vm, log);
+            case 1: return remote(salt, runner, simulationInstallArguments(db, app, appId), props, vm, log);
             case 8: return remote(salt, runner, "flume " + target, props, vm, log);
             case 19: return remote(salt, runner, "anchor " + target, props, vm, log);
             case 5: return remote(salt, runner, "configuration " + target, props, vm, log);
@@ -393,6 +405,39 @@ public final class DeployJarAppWithJDK21 {
                 return message + "；JDK 21 仿真健康检查 UP";
             default: throw new IllegalArgumentException("无效的 JDK 21 仿真发布动作");
         }
+    }
+
+    private static String simulationInstallArguments(JdbcTemplate db, OpsAppEntity app, Long appId) {
+        List<Map<String, Object>> heap = db.queryForList(
+                "SELECT p.prop_name,LOWER(TRIM(v.config_value)) AS heap FROM ops_app_instance_config c "
+                + "JOIN to_scene_resource r ON r.resource_name=CONCAT(?,c.id,'-',r.vm_id) AND r.is_valid='Y' "
+                + "AND FIND_IN_SET(CAST(r.vm_id AS CHAR),c.vm_id)>0 "
+                + "JOIN to_scene s ON s.id=r.scene_id AND s.scene_type='TEST' AND s.is_valid='Y' "
+                + "JOIN to_resource_type t ON t.id=r.resource_type_id AND t.resource_type_code=? AND t.is_valid='Y' "
+                + "JOIN to_resource_prop p ON p.resource_type_id=t.id AND p.is_valid='Y' AND p.prop_name IN ('Xms','Xmx') "
+                + "JOIN to_scene_resource_prop v ON v.resource_id=r.id AND v.prop_id=p.id AND v.is_valid='Y' "
+                + "WHERE c.app_id=? AND c.app_type='app' AND c.jdk_version IN ('JDK21','21') AND TRIM(v.config_value)<>'' "
+                + "GROUP BY p.prop_name,LOWER(TRIM(v.config_value))", Jdk21TestDeployment.RESOURCE_NAME,
+                Jdk21TestDeployment.RESOURCE_TYPE, appId);
+        return nonProductionInstallArguments(app, sharedTestHeap(heap, "Xms"), sharedTestHeap(heap, "Xmx"));
+    }
+
+    private static String nonProductionInstallArguments(OpsAppEntity app, String xms, String xmx) {
+        String port = GeneralJdk21.value(app.getHttpPort(), "");
+        String context = GeneralJdk21.value(app.getWebName(), "").replaceFirst("/$", "");
+        return "install " + quote(app.getAppName()) + " " + quote(port) + " " + quote(context)
+                + " " + quote(xms) + " " + quote(xmx);
+    }
+
+    private static String sharedTestHeap(List<Map<String, Object>> rows, String field) {
+        String value = "";
+        for (Map<String, Object> row : rows) {
+            if (!field.equalsIgnoreCase((String) row.get("prop_name"))) continue;
+            String size = Jdk21Simulation.string(row, "heap");
+            if (!size.matches("[1-9][0-9]{0,8}[kmg]") || (!value.isEmpty() && !value.equals(size))) return "";
+            value = size;
+        }
+        return value;
     }
 
     private static void publishTag(JdbcTemplate db, SaltExecScriptExecutor salt, Map<String, String> props,

@@ -38,11 +38,23 @@ public final class Jdk21ResourceProperties {
             "(?i)password|passwd|secret|token|credential|(?:api|private)[_-]?key|authorization");
     private static final Pattern PRODUCT_RESOURCE = Pattern.compile("JDK21-PRODUCT-deploy-([1-9][0-9]{0,17})-([1-9][0-9]{0,17})");
     private static final String PRODUCT_PLACEHOLDER = "旧生产资源兼容参数。JDK 21 启动只读取明确支持的参数。";
+    private static final String LEGACY_NACOS_CONFIG = "nacos.config.server.info";
+    private static final Pattern LEGACY_NACOS_OPTION = Pattern.compile(
+            "(?:^|\\s)-D(spring\\.cloud\\.nacos\\.config\\.(?:server-addr|namespace|group))=([^\\s]+)");
     private static final String[] PRODUCT_NACOS = {
             "spring.cloud.nacos.config.server-addr", "spring.cloud.nacos.config.namespace", "spring.cloud.nacos.config.group",
             "spring.cloud.nacos.discovery.server-addr", "spring.cloud.nacos.discovery.namespace", "spring.cloud.nacos.discovery.group"
     };
     private static final Pattern MODULE_OPEN = Pattern.compile("[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+=ALL-UNNAMED");
+    private static final Pattern APP_OPTION_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
+    private static final Pattern GC_COLLECTOR = Pattern.compile("Use(?:G1|Z|Parallel|Serial|Shenandoah)GC");
+    private static final Pattern JVM_OPTION = Pattern.compile(
+            "[+-](?:Use(?:G1|Z|Parallel|Serial|Shenandoah)GC|ZGenerational|DisableExplicitGC|ExplicitGCInvokesConcurrent"
+            + "|UseStringDeduplication|ParallelRefProcEnabled|G1UseAdaptiveIHOP|HeapDumpOnOutOfMemoryError|ExitOnOutOfMemoryError)"
+            + "|(?:MaxRAMPercentage|InitialRAMPercentage|MinRAMPercentage)=[0-9]+(?:\\.[0-9]+)?"
+            + "|(?:MaxGCPauseMillis|InitiatingHeapOccupancyPercent|G1ReservePercent|ParallelGCThreads|ConcGCThreads|GCTimeRatio)=[0-9]+"
+            + "|(?:G1HeapRegionSize|SoftMaxHeapSize)=[0-9]+[kKmMgG]?"
+            + "|HeapDumpPath=/(?:[A-Za-z0-9_.%-]+/)*[A-Za-z0-9_.%-]+/?");
     private static final String MANAGED_RESOURCES =
             "FROM to_scene_resource r JOIN to_resource_type t ON t.id=r.resource_type_id AND t.is_valid='Y' "
             + "JOIN to_scene s ON s.id=r.scene_id AND s.is_valid='Y' "
@@ -183,14 +195,15 @@ public final class Jdk21ResourceProperties {
             String key = propertyKey((String) property.get("prop_name"));
             require(inherited.put(key, property) == null, "旧生产资源存在重复参数：" + key);
         }
+        Map<String, String> legacyNacos = legacyNacosParameters(propertyValue(inherited.get(LEGACY_NACOS_CONFIG)));
         for (Map<String, Object> property : properties(db, target)) {
             String name = (String) property.get("prop_name");
             String key = propertyKey(name);
             Map<String, Object> previous = inherited.get(key);
-            if (previous == null || CREDENTIAL_FIELD.matcher(name).find() || managedParameter(key)) continue;
-            String value = (String) previous.get("config_value");
-            if (value == null) value = (String) previous.get("default_value");
-            String description = (String) previous.get("scene_description");
+            if (LEGACY_NACOS_CONFIG.equals(key) || CREDENTIAL_FIELD.matcher(name).find() || skipLegacyInheritance(key)) continue;
+            String value = propertyValue(previous);
+            if (blank(value)) value = legacyNacos.get(key);
+            String description = previous == null ? null : (String) previous.get("scene_description");
             if (sensitive(value)) value = null;
             if (sensitive(description)) description = null;
             if (blank(value) && blank(description)) continue;
@@ -246,6 +259,7 @@ public final class Jdk21ResourceProperties {
         for (Object entry : (Iterable<?>) entries) {
             ScenePropConfig field = (ScenePropConfig) entry;
             String key = propertyKey(field.getPropName());
+            if (LEGACY_NACOS_CONFIG.equals(key)) continue;
             if (compatibilityView ? extraProperties.contains(field.getPropId()) : !templateOrder.containsKey(key)) continue;
             String description = field.getPropDescription();
             if ("version_code".equals(key)) {
@@ -378,35 +392,108 @@ public final class Jdk21ResourceProperties {
         for (String name : PRODUCT_NACOS) {
             String value = GeneralJdk21.value(values.get(name), "");
             if (value.isEmpty()) continue;
-            String pattern = name.endsWith(".server-addr") ? "[A-Za-z0-9][A-Za-z0-9:./,_-]{0,511}" : "[A-Za-z0-9_.-]{1,128}";
-            require(value.matches(pattern), "生产参数格式无效：" + name);
+            require(validNacosParameter(name, value), "生产参数格式无效：" + name);
             args.add("--" + name + "=" + value);
         }
+        appendProductOptions(args, values.get("other-app-params"), values.get("other-jvm-params"));
         return args;
+    }
+
+    static void appendProductOptions(List<String> args, String appOptions, String jvmOptions) {
+        Set<String> appNames = new HashSet<String>();
+        for (String field : optionFields(appOptions)) {
+            int equals = field.indexOf('=');
+            require(equals > 0, "other-app-params 应填写 name=value，以逗号分隔");
+            String name = field.substring(0, equals).trim();
+            String value = field.substring(equals + 1).trim();
+            require(APP_OPTION_NAME.matcher(name).matches() && !Pattern.compile("[\\p{Cntrl}]").matcher(value).find(),
+                    "other-app-params 中的参数名或值格式无效");
+            String key = name.toLowerCase(Locale.ROOT).replaceAll("[_.-]", "");
+            require(!managedAppOption(key) && !CREDENTIAL_FIELD.matcher(name).find() && !sensitive(value),
+                    "other-app-params 不能填写专用运行参数或凭据");
+            require(appNames.add(key), "other-app-params 存在重复参数：" + name);
+            args.add("--app-property=" + name + "=" + value);
+        }
+        Set<String> jvmNames = new HashSet<String>();
+        boolean collector = false;
+        for (String field : optionFields(jvmOptions)) {
+            require(JVM_OPTION.matcher(field).matches() && !field.matches(".*[/]\\.\\.([/].*)?"),
+                    "other-jvm-params 仅支持约定的 GC、内存比例及 Heap Dump 参数");
+            String name = field.replaceFirst("^[+-]", "").split("=", 2)[0];
+            require(jvmNames.add(name), "other-jvm-params 存在重复参数：" + name);
+            if (field.startsWith("+") && GC_COLLECTOR.matcher(name).matches()) {
+                require(!collector, "other-jvm-params 只能显式启用一种垃圾收集器");
+                collector = true;
+            }
+            args.add("--jvm-xx=" + field);
+        }
+    }
+
+    private static String[] optionFields(String value) {
+        return value == null || value.trim().isEmpty() ? new String[0] : value.trim().split("\\s*[,，]\\s*", -1);
+    }
+
+    private static boolean managedAppOption(String key) {
+        if (key.startsWith("springprofiles") || key.startsWith("springconfig") || key.equals("springapplicationjson")
+                || key.equals("serverport") || key.equals("serverservletcontextpath")) return true;
+        for (String name : PRODUCT_NACOS) {
+            if (key.equals(name.replaceAll("[.-]", ""))) return true;
+        }
+        return false;
     }
 
     private static Map<String, String> legacyValues(JdbcTemplate db, Long resource) {
         Map<String, String> values = new HashMap<String, String>();
         Set<String> names = new HashSet<String>();
+        String legacyNacos = null;
         for (Map<String, Object> property : properties(db, resource)) {
             String name = (String) property.get("prop_name");
+            require(names.add(name), "旧版部署资源存在重复参数：" + name);
             String value = (String) property.get("config_value");
             if (blank(value)) value = (String) property.get("default_value");
-            require(names.add(name), "旧版部署资源存在重复参数：" + name);
-            if (!blank(value) && copyable(name, value)) values.put(name, value);
+            if (LEGACY_NACOS_CONFIG.equalsIgnoreCase(name)) legacyNacos = value;
+            else if (!blank(value) && copyable(name, value)) values.put(name, value);
+        }
+        for (Map.Entry<String, String> entry : legacyNacosParameters(legacyNacos).entrySet()) {
+            if (blank(values.get(entry.getKey()))) values.put(entry.getKey(), entry.getValue());
         }
         return values;
+    }
+
+    private static String propertyValue(Map<String, Object> property) {
+        if (property == null) return null;
+        String value = (String) property.get("config_value");
+        return value == null ? (String) property.get("default_value") : value;
+    }
+
+    private static boolean validNacosParameter(String key, String value) {
+        return value.matches(key.endsWith(".server-addr")
+                ? "[A-Za-z0-9][A-Za-z0-9:./,_-]{0,511}" : "[A-Za-z0-9_.-]{1,128}");
+    }
+
+    private static Map<String, String> legacyNacosParameters(String value) {
+        Map<String, String> fields = new HashMap<String, String>();
+        Set<String> seen = new HashSet<String>();
+        if (value == null) return fields;
+        Matcher matcher = LEGACY_NACOS_OPTION.matcher(value);
+        while (matcher.find()) {
+            String key = matcher.group(1), setting = matcher.group(2);
+            if (!seen.add(key)) fields.remove(key);
+            else if (validNacosParameter(key, setting)) fields.put(key, setting);
+        }
+        return fields;
     }
 
     private static boolean copyable(String name, String value) {
         String field = name.toLowerCase(Locale.ROOT);
         return !field.equals("dp_username") && !field.equals("dp_password") && !field.equals("rsyncpassword")
-                && !field.equals("dp_params") && !field.equals("middleware_host") && !managedParameter(field)
+                && !field.equals("dp_params") && !field.equals("middleware_host") && !skipLegacyInheritance(field)
                 && !EMBEDDED_CREDENTIAL.matcher(value).find();
     }
 
-    private static boolean managedParameter(String key) {
-        return "dp_jobname".equals(key) || "dp_jenkins_url".equals(key) || "version_code".equals(key);
+    private static boolean skipLegacyInheritance(String key) {
+        return "dp_jobname".equals(key) || "dp_jenkins_url".equals(key) || "version_code".equals(key)
+                || "other-app-params".equals(key) || "other-jvm-params".equals(key);
     }
 
     private static List<Map<String, Object>> properties(JdbcTemplate db, Long resource) {

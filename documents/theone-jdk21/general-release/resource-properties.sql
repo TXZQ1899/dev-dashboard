@@ -44,7 +44,7 @@ FROM to_resource_type target
 JOIN to_resource_prop legacy ON legacy.resource_type_id = @legacy_type AND legacy.is_valid = 'Y'
 WHERE @property_lock = 1 AND @legacy_count = 41 AND target.is_valid = 'Y'
   AND target.resource_type_code IN ('jdk21-managed-jar-test', 'jdk21-managed-jar-simulation')
-  AND legacy.prop_name NOT IN ('log_level','ch1_topic','jdk_version','rsyncPassWord')
+  AND legacy.prop_name NOT IN ('log_level','ch1_topic','jdk_version','rsyncPassWord','nacos.config.server.info')
   AND NOT EXISTS (SELECT 1 FROM to_resource_prop existing
                   WHERE existing.resource_type_id = target.id AND existing.prop_name = legacy.prop_name);
 

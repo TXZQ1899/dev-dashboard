@@ -33,14 +33,19 @@ public final class Jdk21ProductConfigController {
                 session.setAttribute(CSRF, token);
             }
             response.setHeader("Cache-Control", "no-store");
+            String nonce = UUID.randomUUID().toString();
+            response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'nonce-" + nonce
+                    + "'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'");
             response.setContentType("text/html;charset=UTF-8");
             response.getWriter().print("<!doctype html><html lang='zh-CN'><meta charset='UTF-8'>"
                     + "<title>JDK 21 生产参数</title><h1>生产实例 " + deploy + "</h1>"
-                    + "<form method='post' action='" + request.getContextPath() + "/ops/jdk21/product/config'>"
+                    + "<p role='status'>正在准备 JDK 21 参数…</p>"
+                    + "<form id='jdk21-parameters' method='post' action='" + request.getContextPath() + "/ops/jdk21/product/config'>"
                     + "<input type='hidden' name='appId' value='" + app
                     + "'><input type='hidden' name='deployId' value='" + deploy
                     + "'><input type='hidden' name='csrf' value='" + token
-                    + "'><button>从旧资源初始化 JDK 21 参数</button></form></html>");
+                    + "'></form><script nonce='" + nonce
+                    + "'>document.getElementById('jdk21-parameters').submit();</script></html>");
         } catch (IllegalArgumentException error) {
             response.sendError(409, error.getMessage());
         }

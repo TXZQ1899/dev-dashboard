@@ -64,10 +64,12 @@ class SimulationTagTest(unittest.TestCase):
 
     def test_scope_matches_one_registered_branch_for_the_application(self):
         catalog = self.work / 'catalog'
+        simulation_catalog = self.work / 'simulation-catalog'
         row = '1508|phoenix-product|team/apps/phoenix.git|{}|product/target/product.jar|phoenix/product|/var/lib/jenkins/.ssh/test\n'
-        entries = row.format(self.ref) + row.format('refs/heads/master')
-        catalog.write_text(entries)
-        with patch('tag_simulation_release.CATALOG', catalog):
+        catalog.write_text(row.format(self.ref))
+        simulation_catalog.write_text(row.format('refs/heads/master'))
+        with patch('tag_simulation_release.CATALOG', catalog), \
+                patch('tag_simulation_release.SIMULATION_CATALOG', simulation_catalog):
             for ref in (self.ref, 'refs/heads/master'):
                 tag = '20261202-143041-1508-' + ref.rsplit('/', 1)[-1] + '-contractprobe'
                 scope = dict(appId=1508, ref=ref, codeVersion=tag, commit=self.commit)
@@ -76,7 +78,9 @@ class SimulationTagTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Git ref'):
                 simulation_scope(dict(scope, ref='refs/heads/unregistered',
                                       codeVersion='20261202-143041-1508-unregistered-contractprobe'))
-            catalog.write_text(entries + row.format('refs/heads/master'))
+            catalog.write_text(row.format(self.ref) + row.format('refs/heads/master'))
+            self.assertEqual(simulation_scope(scope)[1], 'refs/heads/master')
+            simulation_catalog.write_text(row.format('refs/heads/master').replace('team/apps/phoenix.git', 'team/other/phoenix.git'))
             with self.assertRaisesRegex(ValueError, 'match one'):
                 simulation_scope(scope)
 

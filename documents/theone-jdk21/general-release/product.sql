@@ -1,9 +1,20 @@
+-- kong_upstreams: existing upstream names, NONE, or CREATE:/gateway-path.
+-- port is an optional override of the application's HTTP port.
 CREATE TABLE IF NOT EXISTS ops_jdk21_product_config (
     deploy_id BIGINT NOT NULL,
-    port INT NOT NULL,
+    port INT DEFAULT NULL,
     kong_upstreams VARCHAR(1000) NOT NULL,
     PRIMARY KEY (deploy_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+SET @jdk21_product_port_migration = IF(EXISTS (
+    SELECT 1 FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ops_jdk21_product_config'
+      AND COLUMN_NAME = 'port' AND IS_NULLABLE = 'NO'
+), 'ALTER TABLE ops_jdk21_product_config MODIFY COLUMN port INT DEFAULT NULL, ALGORITHM=INPLACE, LOCK=NONE', 'DO 0');
+PREPARE jdk21_product_port_migration FROM @jdk21_product_port_migration;
+EXECUTE jdk21_product_port_migration;
+DEALLOCATE PREPARE jdk21_product_port_migration;
 
 CREATE TABLE IF NOT EXISTS ops_jdk21_product_release (
     id BIGINT NOT NULL AUTO_INCREMENT,
@@ -79,7 +90,6 @@ INSERT INTO jdk21_product_parameter_template (prop_name,description) VALUES
     ('checkVersion', NULL),
     ('activeEnv', NULL),
     ('kongApi', NULL),
-    ('nacos.config.server.info', NULL),
     ('kongEnv', NULL),
     ('Xms', 'JDK 21 初始堆大小，例如 2g。'),
     ('Xmx', 'JDK 21 最大堆大小，例如 2g。'),
@@ -90,7 +100,9 @@ INSERT INTO jdk21_product_parameter_template (prop_name,description) VALUES
     ('spring.cloud.nacos.config.group', '生产 Nacos 配置中心分组。'),
     ('spring.cloud.nacos.discovery.server-addr', '生产 Nacos 服务注册中心地址。'),
     ('spring.cloud.nacos.discovery.namespace', '生产 Nacos 服务注册命名空间。'),
-    ('spring.cloud.nacos.discovery.group', '生产 Nacos 服务注册分组。');
+    ('spring.cloud.nacos.discovery.group', '生产 Nacos 服务注册分组。'),
+    ('other-app-params', '附加 Spring Boot 参数，填写 name=value，多个条目用中英文逗号分隔。'),
+    ('other-jvm-params', '附加 JVM GC 和 Heap Dump 参数，填写 +UseG1GC 或 MaxRAMPercentage=50.0 等，多个条目用中英文逗号分隔。');
 
 UPDATE jdk21_product_parameter_template
 SET default_value=CASE prop_name

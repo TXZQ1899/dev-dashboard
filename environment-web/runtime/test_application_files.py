@@ -85,7 +85,6 @@ class FileTests(unittest.TestCase):
                 'JAR_CONFIG\t'+enc(archive)+'\t'+enc(b'BOOT-INF/classes/mapper/ignored.xml')+'\t'+enc(b'<x/>')+'\nFILES_DONE')
         result = {'files':[], 'warnings':[]}
         with tempfile.TemporaryDirectory() as folder, patch.object(f, 'run_script', return_value=body), \
-             patch.object(f.nacos, 'resolve_group', side_effect=lambda value: value), \
              patch.object(f.nacos, 'fetch', return_value=b'key: value') as fetch:
             snapshots = Path(folder)/'files'; snapshots.mkdir()
             f.snapshot_jar_configs(None, process(), result, snapshots)

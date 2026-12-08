@@ -79,6 +79,47 @@ class ProductionVersionTests(unittest.TestCase):
             result = collect_application({'id': 1905}, 'cookie', delay=0)
         self.assertEqual(result['productionVersion']['status'], 'no_deployment')
 
+    def test_simulation_branch_from_app_version_once_for_all_instances(self):
+        class Client:
+            def __init__(self): self.calls = []
+            def get(self, path, params, **kwargs):
+                self.calls.append((path, params))
+                if path.endswith('/list/app'):
+                    if params['envtype'] != 'SIMULATION': return None
+                    return {'deployList': [{'ip': '10.0.0.1'}, {'ip': '10.0.0.2'}]}
+                if path.endswith('/appVersion'): return 'release-1.2'
+                raise AssertionError(path)
+        client = Client()
+        with patch('daily_collection.RuntimeClient', return_value=client):
+            result = collect_application({'id': 1905, 'defaultContrVersionType': 'git'}, 'cookie', delay=0)
+        rows = result['envs']['SIMULATION']
+        self.assertEqual([row['branch'] for row in rows], ['release-1.2', 'release-1.2'])
+        self.assertEqual({row['branchSource'] for row in rows}, {'仿真发布默认分支 appVersion'})
+        self.assertEqual(sum(path.endswith('/appVersion') for path, _ in client.calls), 1)
+
+    def test_simulation_non_git_repo_has_no_branch(self):
+        class Client:
+            def get(self, path, params, **kwargs):
+                if path.endswith('/list/app'):
+                    return {'deployList': [{'ip': '10.0.0.1'}]} if params['envtype'] == 'SIMULATION' else None
+                raise AssertionError(path)
+        with patch('daily_collection.RuntimeClient', return_value=Client()):
+            result = collect_application({'id': 1905, 'defaultContrVersionType': 'svn'}, 'cookie', delay=0)
+        row, = result['envs']['SIMULATION']
+        self.assertEqual(row['branch'], '')
+        self.assertEqual(row['branchSource'], '非 Git 代码库，仿真无分支')
+
+    def test_simulation_invalid_branch_response_fails(self):
+        class Client:
+            def get(self, path, params, **kwargs):
+                if path.endswith('/list/app'):
+                    return {'deployList': [{'ip': '10.0.0.1'}]} if params['envtype'] == 'SIMULATION' else None
+                if path.endswith('/appVersion'): return '  '
+                raise AssertionError(path)
+        with patch('daily_collection.RuntimeClient', return_value=Client()):
+            with self.assertRaises(ExportError):
+                collect_application({'id': 1905, 'defaultContrVersionType': 'git'}, 'cookie', delay=0)
+
     def test_replaces_checkpoint_without_production_version(self):
         app = {'id': 1905}
         refreshed = {'id': '1905', 'csvRows': [], 'productionVersion': {'status': 'found'}}

@@ -20,6 +20,7 @@ public final class PatchJdk21Product {
         route(facade, "deployAllProduct", ".batchGuard($1,$2,$3,$4)", "java.util.List", ENV, STRING, STRING);
         lifecycle(facade, "startBySimple", true);
         lifecycle(facade, "stopBySimple", false);
+        initializeScaledNodes(facade);
         facade.writeFile(args[0]);
 
         CtClass deploy = cp.get("com.lvmama.ops.deploy.controller.OpsAppDeployController");
@@ -60,6 +61,17 @@ public final class PatchJdk21Product {
 
     private static void route(CtClass owner, String name, String call, String... types) throws Exception {
         insert(owner, name, "{ " + RESPONSE + " reply=" + PRODUCT + call + "; if(reply!=null) return reply; }", types);
+    }
+
+    static void initializeScaledNodes(CtClass facade) throws Exception {
+        String app = "com.lvmama.ops.app.entity.OpsAppEntity";
+        for (CtMethod entry : new CtMethod[] {
+                method(facade, "deployCreateByVmList", "java.util.List", ID, app, ENV, STRING),
+                method(facade, "deployCreateByVmListByImport", "java.util.List", ID, app, ENV)}) {
+            if (!patched(entry, "initializeScaledNodes")) {
+                entry.insertAfter("{ " + PRODUCT + ".initializeScaledNodes($_,$3,$4); }");
+            }
+        }
     }
 
     private static void lifecycle(CtClass facade, String name, boolean restart) throws Exception {

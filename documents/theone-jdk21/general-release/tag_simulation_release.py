@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 CATALOG = Path('/etc/jenkins/jdk21-jar-apps.conf')
+SIMULATION_CATALOG = Path('/etc/jenkins/jdk21-jar-simulation-apps.conf')
 KNOWN_HOSTS = '/var/lib/jenkins/.ssh/known_hosts.codeup'
 
 
@@ -31,7 +32,12 @@ def simulation_scope(spec):
     prefix = r'[0-9]{8}-[0-9]{6}-' + app + '-' + re.escape(branch) + '-'
     require(len(tag) <= 255 and re.fullmatch(prefix + r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}', tag),
             'The tag must match the simulation version and Git ref')
-    rows = [line.split('|') for line in CATALOG.read_text().splitlines() if line.startswith(app + '|')]
+    lines = CATALOG.read_text().splitlines()
+    try:
+        lines.extend(SIMULATION_CATALOG.read_text().splitlines())
+    except FileNotFoundError:
+        pass
+    rows = {tuple(line.split('|')) for line in lines if line.startswith(app + '|')}
     require(rows and all(len(row) == 7 for row in rows), 'Invalid JDK 21 application registration')
     matches = [row for row in rows if row[3] == ref]
     require(len(matches) == 1, 'Git ref must match one JDK 21 artifact registration')

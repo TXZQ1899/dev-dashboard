@@ -17,7 +17,7 @@ from datetime import datetime
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, quote
 from zoneinfo import ZoneInfo
 try:
     import aliyun_tenants as tenancy
@@ -358,6 +358,16 @@ class Service:
                 raise CatalogError('当前版本仍在完成激活，请稍后更新部署单元')
             return identifier, (folder/'snapshot.json').read_bytes()
 
+    def config_sync_access(self):
+        from application_config_sync import CodeupAccess
+        saved = credentials()
+        key_id = tenancy.value(saved, 'aliyun_accesskey_id')
+        secret = tenancy.value(saved, 'aliyun_accesskey_secret')
+        organization = tenancy.value(saved, 'codeup_organization_id')
+        if not key_id or not secret or not organization:
+            raise ValueError('请在设置的阿里云租户管理中配置 Codeup 的 AccessKey 和云效企业 ID')
+        return CodeupAccess(key_id, secret, organization)
+
     def start_config_sync(self, payload=None):
         with self.lock:
             payload = payload or {}
@@ -369,9 +379,7 @@ class Service:
                 raise ValueError('应用配置同步正在进行')
             if getattr(self, 'config_single_job', {}).get('status') in ('queued', 'running'):
                 raise ValueError('单应用配置同步正在进行')
-            cookie = (credentials().get('aliyun') or {}).get('value', '')
-            if not cookie:
-                raise ValueError('请先配置可读取 Codeup 仓库的阿里云 Cookie')
+            access = self.config_sync_access()
             version, raw = self.catalog_context()
             snapshot = json.loads(raw)
             repos = read(DATA/'versions'/version/'repositories.json', {})
@@ -453,7 +461,7 @@ class Service:
             elif scope_ids is not None:
                 self.config_sync_job['progress'] = {'total':len(scope_ids),'completed':0, 'ready':0, 'partial':0, 'failed':0, 'skipped':0}
             write(DATA/'application-config-job.json', self.config_sync_job)
-            threading.Thread(target=self._run_config_sync, args=(version,snapshot['apps'],repos['repos'],cookie,retained,scope_ids,excluded_ids), daemon=True, name='application-config-sync').start()
+            threading.Thread(target=self._run_config_sync, args=(version,snapshot['apps'],repos['repos'],access,retained,scope_ids,excluded_ids), daemon=True, name='application-config-sync').start()
             return {'job':dict(self.config_sync_job)}
 
     def config_log(self, event, **values):
@@ -462,6 +470,15 @@ class Service:
             append(DATA, event, **values)
         except OSError:
             self.config_sync_job['logError'] = '详细日志写入失败，请检查数据卷'
+
+    def config_trace(self, event, **values):
+        with self.lock:
+            self.config_log(event, **values)
+            try:
+                from application_config_log import append_unreachable
+                append_unreachable(DATA, {'event':event, **values})
+            except OSError:
+                self.config_sync_job['logError'] = '详细日志写入失败，请检查数据卷'
 
     def config_exclusions(self):
         from application_config_exclusions import read_exclusions
@@ -480,8 +497,7 @@ class Service:
         with self.lock:
             if self.config_sync_job.get('status') in ('queued', 'running') or self.config_single_job.get('status') in ('queued', 'running'):
                 raise ValueError('应用配置同步正在进行，请稍后重试')
-            cookie = (credentials().get('aliyun') or {}).get('value', '')
-            if not cookie: raise ValueError('请先配置可读取 Codeup 仓库的阿里云 Cookie')
+            access = self.config_sync_access()
             version, raw = self.catalog_context()
             snapshot = json.loads(raw)
             repos = read(DATA/'versions'/version/'repositories.json', {})
@@ -491,10 +507,10 @@ class Service:
                 raise ValueError('应用不在当前快照和部署目录中，无法刷新')
             self.config_single_job = {'id':uuid.uuid4().hex, 'status':'queued', 'appId':app_id, 'version':version, 'startedAt':now()}
             write(DATA/'application-config-single-job.json', self.config_single_job)
-            threading.Thread(target=self._run_single_config_sync, args=(app_id,version,apps,repos['repos'],cookie), daemon=True, name='application-config-single').start()
+            threading.Thread(target=self._run_single_config_sync, args=(app_id,version,apps,repos['repos'],access), daemon=True, name='application-config-single').start()
             return {'job':dict(self.config_single_job)}
 
-    def _run_single_config_sync(self, app_id, version, apps, repos, cookie):
+    def _run_single_config_sync(self, app_id, version, apps, repos, access):
         from application_config_sync import CodeupAuthenticationError, run
         def activity(current):
             with self.lock:
@@ -504,8 +520,9 @@ class Service:
             with self.lock:
                 self.config_single_job['result'] = result
                 write(DATA/'application-config-single-job.json', self.config_single_job)
+        activity.trace = self.config_trace
         try:
-            run(DATA, self.catalog_store, version, apps, repos, cookie, update, activity, app_ids=[app_id])
+            run(DATA, self.catalog_store, version, apps, repos, access, update, activity, app_ids=[app_id])
             with self.lock:
                 result = self.config_single_job.get('result', {})
                 status = result.get('status') if result.get('status') in ('ready','partial','failed','skipped') else 'failed'
@@ -517,7 +534,7 @@ class Service:
                 self.config_single_job.update(status='failed', finishedAt=now(), current=None, error=error)
                 write(DATA/'application-config-single-job.json', self.config_single_job)
 
-    def _run_config_sync(self, version, apps, repos, cookie, previous_results=None, scope_ids=None, excluded_ids=None):
+    def _run_config_sync(self, version, apps, repos, access, previous_results=None, scope_ids=None, excluded_ids=None):
         from application_config_sync import CodeupAuthenticationError, run
         last_activity_write = 0.0
         app_started = None
@@ -535,7 +552,7 @@ class Service:
                     write(DATA/'application-config-job.json', self.config_sync_job)
                     last_activity_write = stamp
         def trace(event, **values):
-            with self.lock: self.config_log(event, **values)
+            self.config_trace(event, **values)
         activity.trace = trace
         def update(counts, result):
             # Job metadata contains no configuration content or credentials.
@@ -553,7 +570,7 @@ class Service:
             options = {}
             if scope_ids is not None: options['scope_ids'] = scope_ids
             if excluded_ids: options['excluded_ids'] = excluded_ids
-            counts = run(DATA, self.catalog_store, version, apps, repos, cookie, update, activity, previous_results, **options)
+            counts = run(DATA, self.catalog_store, version, apps, repos, access, update, activity, previous_results, **options)
             with self.lock:
                 status = 'failed' if counts['failed'] and not (counts['ready'] or counts['partial']) else 'partial' if counts['failed'] or counts['partial'] else 'ready'
                 self.config_log('task_finish', status=status, completed=counts.get('completed', 0), total=counts.get('total', 0))
@@ -803,7 +820,56 @@ class Service:
         job = read(DATA/'checks'/identifier/'environment-job.json')
         if not job: raise ValueError('巡检任务不存在')
         folder = DATA/'checks'/identifier/'inspection'
-        return {'job': job, 'reportReady': job.get('status') != 'running' and (folder/'巡检结果.xlsx').is_file() and (folder/'inspection-status.json').is_file()}
+        report_ready = job.get('status') != 'running' and (folder/'巡检结果.xlsx').is_file() and (folder/'inspection-status.json').is_file()
+        if report_ready:
+            self.present_environment_check_completion(job)
+        return {'job': job, 'reportReady': report_ready}
+
+    @staticmethod
+    def present_environment_check_completion(job):
+        if job.get('status') != 'partial' or not job.get('results'):
+            return
+
+        def completed_row(row):
+            if not isinstance(row, list) or len(row) != 3:
+                return row
+            name, state, note = row
+            if name == 'Dubbo' and state == 'UNKNOWN' and note == '非Dubbo 服务':
+                return [name, 'COMPLETE', note]
+            if state != 'PARTIAL' or name not in ('Nginx', 'Kong网关') or not isinstance(note, str):
+                return row
+            summary, *limits = note.split('；')
+            if name == 'Nginx':
+                match = re.fullmatch(r'已分析：Nginx 服务器 [1-9]\d* 台，\d+ 个配置文件', summary)
+                if match and limits and re.fullmatch(r'匹配 Location \d+ 个', limits[0]) and (
+                    len(limits) == 1 or len(limits) == 2 and re.fullmatch(
+                        r'API 监测使用旧版本 .+（生成于 .+），匹配当前端点，可能已过期', limits[1])
+                ):
+                    return [name, 'COMPLETE', note]
+            if name == 'Kong网关':
+                match = re.fullmatch(r'查询 [1-9]\d* 个网关(（[0-9., ]+）)?，匹配 \d+ 条(?: upstream target)?', summary)
+                if match and (match[1] or limits) and all(re.fullmatch(
+                    r'[0-9.]+ 使用 Kong 配置缓存（观察时间 [^）]+），配置可能已变化', limit
+                ) for limit in limits):
+                    return [name, 'COMPLETE', note]
+            return row
+
+        # Older reports counted provenance notices as incomplete. Apply the
+        # current completion rules to known summaries without rewriting reports.
+        rows = [completed_row(row) for row in job['results']]
+        if rows == job['results']:
+            return
+        job['results'] = rows
+        for item in job.get('items', []):
+            details = item.get('details') or []
+            if len(details) == 1 and not item.get('reason') and item.get('status') in ('partial', 'unknown'):
+                row = completed_row(details[0])
+                if row != details[0]:
+                    item.update(status='complete', details=[row])
+        if job.get('items') and all(i.get('status') in ('complete', 'skipped') for i in job['items']) and all(
+            isinstance(row, list) and len(row) > 1 and row[1] in ('COMPLETE', 'SKIPPED') for row in rows
+        ):
+            job['status'] = 'complete'
 
     def environment_check_history(self, unit_id, environment, before=None, limit=20):
         if not isinstance(unit_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', unit_id) or environment not in REQUEST_ENVIRONMENTS:
@@ -822,10 +888,13 @@ class Service:
                 job = read(folder/'environment-job.json')
                 if not isinstance(job, dict) or job.get('id') != identifier or job.get('unitId') != unit_id or job.get('environment') != environment: continue
                 report = folder/'inspection'
+                report_ready = job.get('status') != 'running' and (report/'巡检结果.xlsx').is_file() and (report/'inspection-status.json').is_file()
+                if report_ready:
+                    self.present_environment_check_completion(job)
                 jobs.append({'id':identifier, 'startedAt':job.get('startedAt'), 'finishedAt':job.get('finishedAt'),
                     'status':job.get('status'), 'sourceVersion':job.get('sourceVersion'),
                     'selectedItems':job.get('selectedItems') or [x.get('name') for x in job.get('items', []) if isinstance(x, dict) and x.get('status') != 'skipped' and x.get('name') != '生成 Excel 报告'],
-                    'reportReady':job.get('status') != 'running' and (report/'巡检结果.xlsx').is_file() and (report/'inspection-status.json').is_file()})
+                    'reportReady':report_ready})
                 if len(jobs) > limit: break
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
@@ -901,8 +970,10 @@ class Service:
             if type(duration) is not int or duration not in (30, 60, 120, 300): raise ValueError('无效 TCP 巡检时长')
             if not isinstance(node_ids, list) or any(not isinstance(x, str) for x in node_ids) or len(set(node_ids)) != len(node_ids) or not set(node_ids).issubset({n['instanceId'] for n in nodes}): raise ValueError('无效 TCP 巡检节点')
             if 'TCP 检查' in selected and not node_ids: raise ValueError('请选择 TCP 巡检节点')
+            if 'TCP 检查' not in selected:
+                node_ids = []
             for node in nodes:
-                if 'TCP 检查' not in selected or node['instanceId'] not in node_ids: node.update(status='skipped', reason='未选择 TCP 巀检')
+                if node['instanceId'] not in node_ids: node.update(status='skipped', reason='未选择 TCP 巡检')
             identifier = datetime.now(TZ).strftime('%Y%m%d-%H%M%S-%f')
             app_id = data.get('appId')
             if not app_id: raise ValueError('部署单元没有可确认的来源应用 ID')
@@ -976,13 +1047,16 @@ class Service:
                         if item['status'] in ('running', 'pending'): item.update(status='failed', reason='巡检任务中断')
                     job.update(status='failed', finishedAt=now(), error='巡检任务执行失败，请检查任务日志后重试')
                 else:
-                    rows = read(status_path, {}).get('status', [])
+                    report = read(status_path, {})
+                    rows = report.get('status', [])
                     job['items'][-1]['status'] = 'complete'
                     for item in job['items']:
                         if item['status'] in ('running', 'pending'): item.update(status='unknown', reason='该检查未执行')
                     incomplete = any(len(row) > 1 and str(row[1]).upper() in ('FAILED', 'UNKNOWN', 'PARTIAL') for row in rows)
                     job['status'] = 'complete' if not incomplete and all(item['status'] in ('complete', 'skipped') for item in job['items']) else 'partial'
                     job.update(finishedAt=now(), results=rows)
+                    if report.get('appName'):
+                        job['appName'] = report['appName']
                 for node in job['nodes']:
                     if node['status'] in ('running', 'pending'): node.update(status='unknown', reason='TCP 检查未完成')
                 self.save_environment_check()
@@ -999,7 +1073,24 @@ class Service:
     def environment_check_report(self, identifier):
         state = self.environment_check_state(identifier)
         if not state['reportReady']: raise ValueError('巡检报告尚未生成')
-        return DATA/'checks'/identifier/'inspection'/'巡检结果.xlsx'
+        job = state['job']
+        stamp = identifier
+        for value in (job.get('finishedAt'), job.get('startedAt')):
+            if not isinstance(value, str):
+                continue
+            try:
+                date = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            date = date.astimezone(TZ) if date.tzinfo else date.replace(tzinfo=TZ)
+            stamp = date.strftime('%Y-%m-%d-%H-%M-%S')
+            break
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', str(job.get('appName') or job.get('unitName') or ''))
+        name = name.strip(' .')[:55].rstrip(' .') or 'inspection'
+        filename = f'{name}-{stamp}.xlsx'
+        fallback = filename if filename.isascii() else f'inspection-{stamp}.xlsx'
+        disposition = f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+        return DATA/'checks'/identifier/'inspection'/'巡检结果.xlsx', disposition
 
     def application_check_state(self, identifier=None):
         with self.lock:
@@ -2886,12 +2977,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.server.service.git_check_state())
         if urlsplit(self.path).path == '/api/settings/application-config-sync':
             with self.server.service.lock:
-                return self.json(200, {'job':dict(self.server.service.config_sync_job)})
+                return self.json(200, {'job':dict(self.server.service.config_sync_job)}, compress=True)
         if urlsplit(self.path).path == '/api/settings/application-config-sync/log':
             try:
                 from application_config_log import tail
                 with self.server.service.lock: return self.json(200, tail(DATA))
             except OSError: return self.json(503, {'error':'详细日志读取失败，请检查数据卷'})
+        if urlsplit(self.path).path == '/api/settings/application-config-sync/nacos-unreachable':
+            path = DATA/'nacos-unreachable.csv'
+            try:
+                body = path.read_bytes()
+            except OSError:
+                from application_config_log import reset_unreachable
+                reset_unreachable(DATA)
+                body = path.read_bytes()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/csv; charset=utf-8')
+            self.send_header('Content-Disposition', 'attachment; filename="nacos-unreachable.csv"')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
         if urlsplit(self.path).path == '/api/settings/application-config-exclusions':
             try: return self.json(200, self.server.service.config_exclusions())
             except ValueError as exc: return self.json(503, {'error':str(exc)})
@@ -2982,11 +3088,11 @@ class Handler(BaseHTTPRequestHandler):
         if urlsplit(self.path).path == '/api/catalog/environment-check/download':
             identifier = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
             try:
-                path = self.server.service.environment_check_report(identifier)
+                path, disposition = self.server.service.environment_check_report(identifier)
                 with path.open('rb') as source:
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-                    self.send_header('Content-Disposition', f'attachment; filename="inspection-{identifier}.xlsx"')
+                    self.send_header('Content-Disposition', disposition)
                     self.send_header('Cache-Control', 'no-store')
                     self.send_header('Content-Length', str(os.fstat(source.fileno()).st_size))
                     self.end_headers()
@@ -3055,7 +3161,7 @@ class Handler(BaseHTTPRequestHandler):
         if request_path == '/api/settings/tenant-summaries':
             return self.json(200, self.server.service.aliyun_tenant_summaries())
         if self.path=='/api/settings/page-state':return self.json(200,self.server.service.page_status())
-        if self.path=='/api/settings/state':return self.json(200,self.server.service.status())
+        if self.path=='/api/settings/state':return self.json(200,self.server.service.status(),compress=True)
         if self.path == '/api/topology/domain-chain' or self.path.startswith('/api/topology/domain-chain?'):
             params=parse_qs(urlsplit(self.path).query)
             try: return self.json(200,self.server.service.domain_chain_query(params))

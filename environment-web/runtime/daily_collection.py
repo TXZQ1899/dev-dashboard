@@ -155,6 +155,7 @@ def collect_application(app, cookie, delay=.1):
               'repository': ar['Git/代码库地址'], 'branch': ar['分支'], 'envs': {}, 'errors': [], 'capturedAt': now()}
     csv_rows = []
     configs = {}
+    simulation_branch = None
     for env in ENVIRONMENTS:
         result['envs'][env] = []
         obj = client.get('/theone-web/ops/app/list/app', {'appId': app['id'], 'envtype': env}, allow_empty_environment=True)
@@ -185,6 +186,19 @@ def collect_application(app, cookie, delay=.1):
                     row['branch'] = config.get('versionControlName') or ''
                     row['repository'] = config.get('versionControlUrl') or result['repository']
                     row['branchSource'] = '测试实例配置 versionControlName'
+                elif env == 'SIMULATION':
+                    if str(app.get('defaultContrVersionType') or '').strip().lower() != 'git':
+                        row['branchSource'] = '非 Git 代码库，仿真无分支'
+                    else:
+                        # The deploy dialog reads the same endpoint for git apps;
+                        # reply.obj is the default branch/version name string.
+                        if simulation_branch is None:
+                            fetched = client.get('/theone-web/ops/app/appVersion', {'appId': app['id']})
+                            if not isinstance(fetched, str) or not fetched.strip():
+                                raise ExportError('仿真默认分支接口未返回有效分支名')
+                            simulation_branch = fetched.strip()
+                        row['branch'] = simulation_branch
+                        row['branchSource'] = '仿真发布默认分支 appVersion'
                 elif env != 'TEST':
                     row['branch'], row['branchSource'] = 'master', '非测试环境按约定使用 master'
                 else:

@@ -15,10 +15,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 from analyze_logs import analyze
-from dependencies import collect_config, inspect_dubbo, tcp_display_rows, unlisted_urls
+from dependencies import collect_config, export_config_summary, inspect_dubbo, tcp_display_rows, unlisted_urls
 from tcp_run import collect as collect_tcp
 
 HERE = Path(__file__).resolve().parent
+NON_DUBBO = '非Dubbo 服务'
 STAGE_LABELS = {
     'Nginx 与配置引用': ['Nginx', '配置引用'], 'Kong网关': ['Kong网关'], 'API 流量': ['API 流量'], 'DNS': ['DNS'],
     '进程与 JVM、日志分析': ['当前进程 ', '应用日志 '],
@@ -144,24 +145,57 @@ def kong_rows(kong):
     return rows
 
 
-def nginx_status(snap):
+def nginx_location_key(row):
+    domains = row.get('domains') or []
+    if isinstance(domains, str):
+        domains = re.split(r'[,\s]+', domains)
+    return (row.get('serverIp') or '', row.get('instance') or '', row.get('file') or '',
+            row.get('uri') or '', tuple(sorted(set(filter(None, domains)))))
+
+
+def nginx_matches(snap):
     api = snap['apiMonitor']
-    state = 'UNKNOWN' if not snap['endpoints'] or not snap['nginxServersScanned'] or not api['available'] else 'PARTIAL' if snap['nginxErrors'] or api.get('fallback') else 'COMPLETE'
-    locations = {(r.get('Nginx服务器IP'),r.get('Nginx实例'),r.get('配置文件'),r.get('URI'),r.get('域名')) for r in api['rows']}
-    count = str(len(locations)) if api['available'] else '未知'
+    exported = {}
+    for row in api['rows']:
+        match = {
+            'serverIp': row.get('Nginx服务器IP', ''), 'instance': row.get('Nginx实例', ''),
+            'file': row.get('配置文件', ''), 'uri': row.get('URI', ''), 'domains': row.get('域名', ''),
+            'checkedAt': api.get('generatedAt', ''),
+            'source': 'API 监测导出 ' + (api.get('sourceVersion') or ''),
+            'evidence': '旧版导出匹配当前端点' if api.get('fallback') else '导出匹配当前端点',
+            'matchedEndpoints': [],
+        }
+        grouped = exported.setdefault(nginx_location_key(match), match)
+        endpoint = row.get('服务IP+端口', '').strip()
+        if endpoint and endpoint not in grouped['matchedEndpoints']:
+            grouped['matchedEndpoints'].append(endpoint)
+    return snap['nginx'] + list(exported.values())
+
+
+def nginx_status(snap, matches):
+    api = snap['apiMonitor']
+    locations = {nginx_location_key(r) for r in matches if r.get('uri')}
+    count = str(len(locations)) if matches or api['available'] else '未知'
+    if not snap['endpoints'] or (not matches and (not snap['nginxServersScanned'] or not api['available'])):
+        state = 'UNKNOWN'
+    elif not snap['nginxServersScanned'] or not api['available'] or snap['nginxErrors']:
+        state = 'PARTIAL'
+    else:
+        state = 'COMPLETE'
     note = '已分析：Nginx 服务器 %d 台，%d 个配置文件；匹配 Location %s 个' % (snap['nginxServersScanned'], snap['nginxFilesScanned'], count)
     if not api['available']: note += '；'+api['warning']
-    if api.get('fallback'): note += '；API 监测使用旧版本 %s（生成于 %s），匹配当前端点，可能已过期' % (api['sourceVersion'], api.get('generatedAt') or '未知')
     if snap['nginxErrors']: note += '；'+'；'.join(snap['nginxErrors'][:5])
     return ['Nginx', state, note]
 
 
 def kong_status(kong):
     informational = '仅按字面 IP:端口匹配；未核验 Target 健康状态'
-    warnings = [w for w in kong['warnings'] if w != informational]
-    state = 'UNKNOWN' if not kong['queried'] and not kong['matches'] else 'PARTIAL' if warnings else 'COMPLETE'
-    note = '查询 %d 个网关，匹配 %d 条' % (kong['queried'], len(kong['matches']))
-    if warnings: note += '；'+'；'.join(warnings)
+    errors = [w for w in kong['warnings'] if w != informational and ' 使用 Kong 配置缓存（' not in w]
+    state = 'UNKNOWN' if not kong['queried'] and not kong['matches'] else 'PARTIAL' if errors else 'COMPLETE'
+    hosts = ', '.join(kong['queriedHosts'])
+    note = '查询 %d 个网关%s，匹配 %d 条 upstream target' % (
+        kong['queried'], f'（{hosts}）' if hosts else '', len(kong['matches']))
+    if errors: note += '；'+'；'.join(errors)
     return ['Kong网关', state, note]
 
 
@@ -236,25 +270,37 @@ def endpoint_counts(report):
     return result, missing
 
 
-def requested_status(row, config, dubbo, reports):
+def dubbo_summary(config):
+    if not config.get('files'):
+        return None
+    evidence = config.get('dubboEvidence', [])
+    registries = [r for r in config.get('components', []) if r.get('kind') == 'Dubbo 注册中心']
+    roles = []
+    for role, label in (('PROVIDER', 'Dubbo Provider'), ('CONSUMER', 'Dubbo Consumer')):
+        declarations = [r for r in evidence if r.get('role') == role]
+        if declarations:
+            names = list(dict.fromkeys(r['name'] for r in declarations if r.get('name')))
+            roles.append(f'{label} {", ".join(names) or "名称未声明"}')
+    if not roles or (not registries and not any(r.get('role') == 'REGISTRY' for r in evidence)):
+        return NON_DUBBO
+    addresses = []
+    for registry in registries:
+        host, port = registry.get('host'), registry.get('port')
+        if host and port and registry.get('confidence') != 'UNKNOWN':
+            address = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+            if address not in addresses:
+                addresses.append(address)
+    return '；'.join([*roles, '注册中心 '+(', '.join(addresses) or '地址未解析')])
+
+
+def requested_status(row, config, reports):
     label, state, _ = row
-    if label == '应用配置与关联组件' and config and config.get('files'):
-        actual_warnings = [w for w in config.get('warnings', []) if not w.startswith('生产配置原文未导出')]
+    if label == '应用配置与关联组件' and state in ('COMPLETE', 'PARTIAL') and config and config.get('files'):
         count, systems, unresolved = component_system_counts(config)
         note = '识别 %d 个关联组件，%d 个关联系统' % (count, systems)
         if unresolved: note += '；%d 条地址未解析' % unresolved
-        if actual_warnings: note += '；部分配置分析不完整'
-        return [label, 'PARTIAL' if actual_warnings else 'COMPLETE', note]
-    if label == 'Dubbo' and dubbo and state != 'FAILED':
-        roles = {r.get('role') for r in dubbo.get('rows', []) if r.get('role') in ('PROVIDER', 'CONSUMER')}
-        declared = {r.get('role') for r in (config or {}).get('dubboEvidence', []) if r.get('role') in ('PROVIDER', 'CONSUMER')}
-        labels = {'PROVIDER':'Dubbo Provider', 'CONSUMER':'Dubbo Consumer'}
-        selected = roles or declared
-        note = '、'.join(labels[r] for r in ('PROVIDER', 'CONSUMER') if r in selected) if selected else '未识别 Dubbo 角色'
-        if declared and not roles: note += '（配置声明，运行时未核实）'
-        failures = [w for w in dubbo.get('warnings', []) if '查询失败' in w or '未支持' in w or '截断' in w or '读取失败' in w]
-        if failures: note += '；注册中心检查不完整'
-        return [label, 'PARTIAL' if failures else 'COMPLETE', note]
+        if config['warnings']: note += '；' + '；'.join(config['warnings'])
+        return [label, state, note]
     if label.startswith('TCP '):
         report = reports.get(label[4:])
         if not report or report.get('status') not in ('complete', 'partial'): return row
@@ -268,8 +314,16 @@ def requested_status(row, config, dubbo, reports):
     return row
 
 
+def stage_failure(message, exc):
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f'{message}（子进程退出码 {exc.returncode}）'
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f'{message}（子进程超时）'
+    return f'{message}（{type(exc).__name__}）'
+
+
 def main():
-    global _status
+    global _stage, _status
     parser = argparse.ArgumentParser(description='缩容巡检（开发中，未完成的检查会标记 UNKNOWN）')
     parser.add_argument('--app-id', required=True)
     parser.add_argument('--environment', choices=['PRODUCT', 'TEST', 'SIMULATION'], default='PRODUCT')
@@ -289,6 +343,7 @@ def main():
     os.environ['ENVSCOPE_INSPECTION_TARGETS'] = str(args.targets)
     args.output.mkdir(parents=True, exist_ok=True, mode=0o700)
     status = [['检查', '状态', '说明']]
+    _stage = None
     _status = status
     sheets = {}
     if selected & {'Nginx', '配置引用'}: stage('Nginx 与配置引用')
@@ -298,13 +353,14 @@ def main():
         snap = json.loads(result.stdout)
         log('快照 %s；端点 %d；Nginx 路由 %d；配置引用 %d' % (snap['version'], len(snap['endpoints']), len(snap['nginx']), len(snap['references'])))
         sheets['部署端点'] = [['服务器IP', '端口', '来源']] + [[r['ip'], r['port'], r['sources']] for r in snap['endpointSources']]
-        sheets['Nginx'] = [['服务器IP', '配置文件', 'URI', '域名', '目标', '后端', '命中端点', 'location', '片段置信度', '采集时间', '来源', '证据']] + [[r.get(k, '') for k in ('serverIp', 'file', 'uri', 'domains', 'target', 'backends', 'matchedEndpoints', 'snippet', 'snippetStatus', 'checkedAt', 'source', 'evidence')] for r in snap['nginx']]
+        nginx = nginx_matches(snap)
+        sheets['Nginx'] = [['服务器IP', '配置文件', 'URI', '域名', '目标', '后端', '命中端点', 'location', '片段置信度', '来源时间', '来源', '证据', 'Nginx实例']] + [[r.get(k, '') for k in ('serverIp', 'file', 'uri', 'domains', 'target', 'backends', 'matchedEndpoints', 'snippet', 'snippetStatus', 'checkedAt', 'source', 'evidence', 'instance')] for r in nginx]
         sheets['API监测入口'] = [['Nginx服务器IP','Nginx实例','配置文件','域名','URI','服务IP+端口','应用ID','应用匹配说明','链路状态','链路置信度']] + [[r.get(k,'') for k in ('Nginx服务器IP','Nginx实例','配置文件','域名','URI','服务IP+端口','应用ID','应用匹配说明','链路状态','链路置信度')] for r in snap['apiMonitor']['rows']]
         sheets['配置引用'] = [['应用ID', '应用名', '配置文件', '行号', '配置项', '命中端点', '配置分组']] + [[r.get(k, '') for k in ('appId', 'appName', 'file', 'line', 'content', 'matchedEndpoints', 'group')] for r in snap['references']]
         api_monitor = snap['apiMonitor']
         sheets['Nginx核查限制'] = [['类型','说明'], ['API 监测导出来源版本',api_monitor.get('sourceVersion') or '未知'], ['API 监测导出时间',api_monitor.get('generatedAt') or '未知'], ['版本限制','旧版导出与当前端点匹配，可能已过期' if api_monitor.get('fallback') else '使用同版本导出'], ['匹配范围','清单未匹配不代表无流量']] + [['采集限制',w] for w in snap['nginxWarnings']] + [['读取错误',e] for e in snap['nginxErrors']]
         if any(not r.get('应用ID','').strip() for r in api_monitor['rows']): sheets['Nginx核查限制'].append(['应用身份','包含应用身份待确认的端点候选'])
-        if 'Nginx' in selected: status.append(nginx_status(snap))
+        if 'Nginx' in selected: status.append(nginx_status(snap, nginx))
         refs = [r for r in snap['references'] if str(r.get('appId','')) != str(snap['appId'])]
         ref_count = len({str(r['appId']) for r in refs if r.get('appId')})
         config_state = 'UNKNOWN' if not snap['endpoints'] or not snap['configFilesScanned'] else 'PARTIAL' if snap['configErrors'] or any(not r.get('appId') for r in refs) else 'COMPLETE'
@@ -418,27 +474,65 @@ def main():
                 status.extend([[label+ip,'FAILED',type(exc).__name__] for name, label in [('进程与 JVM','当前进程 '),('日志采集与分析','应用日志 ')] if name in selected])
                 log(ip+' 实时采集失败：'+type(exc).__name__)
     sheets.update({'当前进程':processes_sheet, '日志文件':files_sheet, 'API访问':apis_sheet, '访问时段':hours_sheet, '异常时段':errors_sheet})
-    if 'snap' in locals() and selected & {'应用配置与关联组件', 'Dubbo'}:
-        stage('应用配置与关联组件')
-        log('开始在容器内分析当前环境的已保存应用配置并导出脱敏摘要')
+    config = None
+    config_error = ''
+    if selected & {'应用配置与关联组件', 'Dubbo'}:
+        if '应用配置与关联组件' in selected:
+            stage('应用配置与关联组件')
+            log('开始分析当前环境的已保存应用配置')
+        else:
+            stage('Dubbo')
+            log('读取当前环境的配置快照以识别 Dubbo 注册中心')
         try:
-            config = collect_config(args.app_id, args.environment, processes_by_ip, args.output/'app_configs')
+            config = collect_config(args.app_id, args.environment, processes_by_ip)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            config_error = stage_failure('应用配置快照读取失败', exc)
+    if '应用配置与关联组件' in selected:
+        if config_error:
+            status.append(['应用配置与关联组件', 'FAILED', config_error])
+            log(config_error)
+        elif not config['files']:
+            status.append(['应用配置与关联组件', 'UNKNOWN', '；'.join(config['warnings'])])
+        else:
+            export_note = '已导出脱敏摘要'
+            try:
+                export_config_summary(config, args.output/'app_configs')
+            except (OSError, ValueError) as exc:
+                export_note = stage_failure('配置脱敏摘要保存失败', exc)
+                config['warnings'].append(export_note)
             sheets['关联组件'] = [['组件类型','主机/IP','端口','协议','配置文件','配置键','行号','来源','端点声明置信度','证据及范围']] + [[c.get(k,'') for k in ('kind','host','port','protocol','file','key','line','source','confidence','scope')] for c in config['components']]
             urls = unlisted_urls(config['urls'], config['components'])
             sheets['引用URL'] = [['URL（不含认证信息及查询参数）','配置文件','行号','来源','证据及范围']] + [[u.get(k,'') for k in ('url','file','line','source','scope')] for u in urls]
-            state='UNKNOWN' if not config['files'] else 'PARTIAL' if config['warnings'] else 'COMPLETE'
-            if '应用配置与关联组件' in selected: status.append(['应用配置与关联组件',state,'配置快照 %s；分析 %d 个文件，导出脱敏摘要；识别 %d 个端点，引用URL %d 条（已排除组件重复 %d 条）；生效状态未核实；%s' % (config['snapshotVersion'],len(config['files']),len(config['components']),len(urls),len(config['urls'])-len(urls),'; '.join(config['warnings']))])
-            log('已分析 %d 个配置文件，识别 %d 个端点和 %d 个非重复 URL（仅导出脱敏摘要）' % (len(config['files']),len(config['components']),len(urls)))
-            if 'Dubbo' in selected:
-                stage('Dubbo')
-                log('开始 Dubbo 注册关系检查')
-                dubbo=inspect_dubbo(args.app_id,args.environment,snap,config,processes_by_ip)
+            state = 'PARTIAL' if config['warnings'] else 'COMPLETE'
+            status.append(['应用配置与关联组件', state, '配置快照 %s；分析 %d 个文件；%s；识别 %d 个端点，引用 URL %d 条；生效状态未核实；%s' % (config['snapshotVersion'], len(config['files']), export_note, len(config['components']), len(urls), '；'.join(config['warnings']))])
+            log('已分析 %d 个配置文件，识别 %d 个端点和 %d 个非重复 URL' % (len(config['files']), len(config['components']), len(urls)))
+    if 'Dubbo' in selected:
+        if '应用配置与关联组件' in selected:
+            stage('Dubbo')
+        if 'snap' not in locals():
+            status.append(['Dubbo', 'UNKNOWN', '部署快照不可用，无法核对 Dubbo 注册关系'])
+        else:
+            evidence = config if config is not None else {'warnings': [config_error]}
+            summary = dubbo_summary(evidence)
+            try:
+                if summary == NON_DUBBO:
+                    dubbo = {'status':'COMPLETE', 'rows':[], 'warnings':evidence.get('warnings', [])}
+                    detail = '已检查所选环境的应用配置，未发起注册中心查询'
+                else:
+                    if summary:
+                        log('开始 Dubbo 注册关系检查')
+                    dubbo = inspect_dubbo(args.app_id, args.environment, snap, evidence, processes_by_ip)
+                    detail = '匹配 %d 条注册关系' % len(dubbo['rows']) if dubbo['status'] in ('COMPLETE', 'PARTIAL') else 'Dubbo 注册关系未核实'
                 keys=('registry','interface','role','providerName','providerIp','providerPort','providerAppId','providerAppName','providerConfidence','consumerName','consumerIp','consumerPort','consumerAppId','consumerAppName','consumerConfidence')
                 sheets['Dubbo服务'] = [['Dubbo Register','服务接口','当前应用角色','Provider Name','Provider IP','Provider 端口','Provider 应用ID','Provider 应用名称','Provider 归属置信度','Consumer Name','Consumer IP','Consumer 端口','Consumer 应用ID','Consumer 应用名称','Consumer 归属置信度']] + [[r.get(k,'') for k in keys] for r in dubbo['rows'] if r.get('role') in ('PROVIDER','CONSUMER')]
-                status.append(['Dubbo',dubbo['status'],'匹配 %d 条注册关系；%s' % (len(dubbo['rows']),'; '.join(dubbo['warnings']))])
-                log('Dubbo：'+dubbo['status']+'，匹配 %d 条' % len(dubbo['rows']))
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            status.extend([[name, 'FAILED' if name == '应用配置与关联组件' else 'UNKNOWN', type(exc).__name__] for name in ('应用配置与关联组件','Dubbo') if name in selected]);log('配置分析失败：'+type(exc).__name__)
+                notes = [detail, *dubbo['warnings']]
+                sheets['Dubbo核查限制'] = [['说明'], ['巡检说明中的角色与名称来自应用配置声明'], *[[note] for note in notes]]
+                status.append(['Dubbo', dubbo['status'], summary or '；'.join(notes)])
+                log('Dubbo 检查状态：'+(NON_DUBBO if summary == NON_DUBBO else dubbo['status']))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                detail = stage_failure('Dubbo 注册中心检查失败', exc)
+                status.append(['Dubbo', 'FAILED', '；'.join(filter(None, (summary, detail)))])
+                log(detail)
     if 'TCP 检查' in selected and 'snap' in locals():
         stage('TCP 检查')
         log(f'开始逐台进行 {args.tcp_duration} 秒 TCP 连接检测' if not args.tcp_reports else f'读取指定的 {args.tcp_duration} 秒 TCP 检测报告')
@@ -475,12 +569,14 @@ def main():
     sheets['检查详情'] = [list(row) for row in status]
     snap_result, kong_result, dns_result = locals().get('snap'), locals().get('kong'), locals().get('dns')
     status = [status[0]] + [short_status(row, snap_result, kong_result, dns_result, processes_by_ip) for row in status[1:]]
-    config_result, dubbo_result, tcp_results = locals().get('config'), locals().get('dubbo'), locals().get('by_ip', {})
-    status = [status[0]] + [requested_status(row, config_result, dubbo_result, tcp_results) for row in status[1:]]
+    tcp_results = locals().get('by_ip', {})
+    status = [status[0]] + [requested_status(row, config, tcp_results) for row in status[1:]]
     sheets = {'检查状态': status, **sheets}
     path = args.output / '巡检结果.xlsx'
     workbook(path, sheets)
-    (args.output/'inspection-status.json').write_text(json.dumps({'status':status[1:], 'sourceVersion':args.version}, ensure_ascii=False), encoding='utf-8')
+    (args.output/'inspection-status.json').write_text(json.dumps({
+        'status':status[1:], 'sourceVersion':args.version, 'appName':(snap_result or {}).get('appName'),
+    }, ensure_ascii=False), encoding='utf-8')
     log('Excel 报告已生成；未完成项请查看检查状态')
     return 0
 

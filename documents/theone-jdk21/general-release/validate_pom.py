@@ -12,12 +12,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 KNOWN_HOSTS = '/var/lib/jenkins/.ssh/known_hosts.codeup'
 CATALOG = Path('/etc/jenkins/jdk21-jar-apps.conf')
 TEST_CATALOG = Path('/etc/jenkins/jdk21-jar-test-apps.conf')
+SIMULATION_CATALOG = Path('/etc/jenkins/jdk21-jar-simulation-apps.conf')
 MAVEN_CACHE = Path('/var/lib/jenkins/.m2/repository')
 POM_LIMIT = 262144
 MAX_MODELS = 128
@@ -27,6 +29,10 @@ COMPILER = 'maven-compiler-plugin'
 
 
 class Unconfirmed(ValueError):
+    pass
+
+
+class RegistrationConflict(ValueError):
     pass
 
 
@@ -159,6 +165,7 @@ class Maven:
         self.read=read
         self.external=external
         self.models={}
+        self.parents={}
         self.visits=0
 
     def model(self,path, stack=()):
@@ -169,6 +176,7 @@ class Maven:
         raw=self.external(path) if isinstance(path,tuple) else self.read(path)
         root=project(raw)
         parent=root.find('parent')
+        parent_path=None
         props,compiler={},{}
         if parent is not None:
             expected=tuple(field(parent,key) for key in ('groupId','artifactId','version'))
@@ -184,9 +192,11 @@ class Maven:
                     if all(x==y or (x=='${revision}' and y==local_model[0].get('revision'))
                            for x,y in zip(expected,local_model[2])):
                         own=local_model
+                        parent_path=local
             if own is None and self.external(expected):
                 own=self.model(expected,stack+(path,))
                 checked(own[2]==expected,'Cached Maven parent coordinates do not match')
+                parent_path=expected
             if own is not None:
                 props,compiler=dict(own[0]),dict(own[1])
         props.update(properties(root))
@@ -195,7 +205,13 @@ class Maven:
         identity=tuple(field(root,key) or (field(parent,key) if parent is not None else None)
                        for key in ('groupId','artifactId','version'))
         self.models[path]=(props,compiler,identity,root)
+        self.parents[path]=parent_path
         return self.models[path]
+
+    def lineage(self,path):
+        while path is not None:
+            yield self.model(path)[3]
+            path=self.parents[path]
 
     def versions(self,path, stack=()):
         self.visits+=1
@@ -238,11 +254,21 @@ def exact_registrations(entries,app_id,repo,ref):
     return {row for row in entries if (row[0],row[2],row[3])==(str(app_id),repo,ref)}
 
 
-def profile_for_test(entries,app_id,repo,ref):
-    if not ref.startswith('refs/heads/'):
+def registration_profile(manual, local, peer, app_id, repo, ref, simulation):
+    active=manual+local
+    # The simulation tagger selects by application and ref within the simulation catalog.
+    if simulation and any(row[0]==str(app_id) and row[3]==ref and row[2]!=repo for row in active):
+        raise RegistrationConflict('Simulation ref belongs to multiple repositories')
+    for entries in (active,peer):
+        exact=exact_registrations(entries,app_id,repo,ref)
+        if len(exact)>1:
+            raise RegistrationConflict('Multiple exact registrations')
+        if exact:
+            return next(iter(exact))
+    if ref=='HEAD':
         return None
     profiles={(row[0],row[1],row[2],ref,row[4],row[5],row[6])
-              for row in entries if (row[0],row[2])==(str(app_id),repo)}
+              for row in active+peer if (row[0],row[2])==(str(app_id),repo)}
     return next(iter(profiles)) if len(profiles)==1 else None
 
 
@@ -281,6 +307,71 @@ def matches_maven_artifact(read,maven,pom,archive):
                for node in outputs)
 
 
+def boot_plugins(root, location):
+    return [plugin for plugin in root.findall(location)
+            if field(plugin,'groupId')=='org.springframework.boot'
+            and field(plugin,'artifactId')=='spring-boot-maven-plugin']
+
+
+def discover_maven_archive(read,maven,pom):
+    job_modules={path for path,_ in modules(read,'pom.xml')}
+    # The Jenkins job does not select profiles. A repository Maven config can, so retain
+    # all profile checks there. Otherwise only profiles with activation can affect packaging.
+    repository_maven_config=read('.mvn/maven.config') is not None
+    archives=[]
+    for module,root in modules(read,pom):
+        if module not in job_modules or (field(root,'packaging') or 'jar')!='jar':
+            continue
+        lineage=list(maven.lineage(module))
+        active=[]
+        settings=[]
+        for index,model in enumerate(lineage):
+            direct=boot_plugins(model,'build/plugins/plugin')
+            managed=boot_plugins(model,'build/pluginManagement/plugins/plugin')
+            checked(len(direct)<=1 and len(managed)<=1,'Duplicate Spring Boot plugin configuration')
+            active.extend(plugin for plugin in direct if index==0 or field(plugin,'inherited')!='false')
+            settings.extend((plugin,index) for plugin in direct+managed
+                            if index==0 or field(plugin,'inherited')!='false')
+        if not active:
+            continue
+        active_profiles=(profile for model in lineage for profile in model.findall('profiles/profile')
+                         if repository_maven_config or profile.find('activation') is not None)
+        checked(not any(profile.find('build/finalName') is not None
+                        or profile.find('build/directory') is not None
+                        or boot_plugins(profile,'build/plugins/plugin')
+                        or boot_plugins(profile,'build/pluginManagement/plugins/plugin')
+                        for profile in active_profiles),'Maven profile can change the executable artifact')
+        repackage=set()
+        phases={}
+        for plugin,index in settings:
+            config=plugin.find('configuration')
+            executions=plugin.findall('executions/execution')
+            for configuration in [config]+[run.find('configuration') for run in executions]:
+                checked(configuration is None or not any(field(configuration,key)
+                        for key in ('classifier','outputDirectory','skip')), 'Custom Spring Boot artifact output')
+            for run in executions:
+                if index and field(run,'inherited')=='false':
+                    continue
+                execution_id=field(run,'id') or 'default'
+                phase=field(run,'phase')
+                if phase:
+                    phases.setdefault(execution_id,phase)
+                if any((goal.text or '').strip()=='repackage' for goal in run.findall('goals/goal')):
+                    repackage.add(execution_id)
+        checked(len(repackage)==1,'Cannot establish a unique Spring Boot repackage execution')
+        checked(phases.get(next(iter(repackage))) in (None,'package','prepare-package'),'Unexpected repackage phase')
+        props,_,identity,_=maven.model(module)
+        props=dict(props,**{'project.artifactId':identity[1] or '', 'project.version':identity[2] or ''})
+        final_name=next((value for model in lineage for value in [field(model,'build/finalName')] if value),
+                        '${project.artifactId}-${project.version}')
+        directory=next((value for model in lineage for value in [field(model,'build/directory')] if value),'target')
+        filename=interpolate(final_name,props)
+        checked(directory in ('target','${project.basedir}/target') and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',filename),
+                'Cannot establish the Maven archive path')
+        archives.append((Path(module).parent/'target'/(filename+'.jar')).as_posix())
+    return archives[0] if len(archives)==1 else None
+
+
 def ssh_key(repo, entries):
     matching={item[6] for item in entries if item[2]==repo}
     keys=matching or {item[6] for item in entries}
@@ -308,12 +399,21 @@ def cached_parent(coordinate):
 def verify(source):
     repo,ref,pom=coordinates(source)
     entries=catalog()
-    key=ssh_key(repo,entries)
+    simulation=source.get('simulationCatalog') is True
     test=source.get('testCatalog') is True
-    prepare=test and source.get('prepareTestRegistration') is True
-    known=entries+catalog(TEST_CATALOG,optional=True) if test else entries
-    matching=exact_registrations(known,source.get('appId'),repo,ref)
-    profile=None if matching or not prepare else profile_for_test(entries,source.get('appId'),repo,ref)
+    supplemental=SIMULATION_CATALOG if simulation else TEST_CATALOG if test else None
+    prepare=source.get('prepareRegistration') is True and supplemental is not None
+    local=catalog(supplemental,optional=True) if supplemental else []
+    peer_path=TEST_CATALOG if simulation else SIMULATION_CATALOG
+    peer=catalog(peer_path,optional=True) if prepare else []
+    app_id=source.get('appId')
+    exact=exact_registrations(entries+local+peer,app_id,repo,ref)
+    if prepare:
+        row=registration_profile(entries,local,peer,app_id,repo,ref,simulation)
+    else:
+        matching=exact_registrations(entries+local,app_id,repo,ref)
+        row=next(iter(matching)) if len(matching)==1 else None
+    key=ssh_key(repo,[row] if row else entries+local+peer)
     env=dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
     env['GIT_SSH_COMMAND']=' '.join(shlex.quote(arg) for arg in ('ssh','-F','/dev/null','-o','BatchMode=yes',
                             '-o','ConnectTimeout=6','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes',
@@ -364,21 +464,39 @@ def verify(source):
         result={'result':'OK' if versions and all(v==21 for v in versions) else 'MISMATCH','commit':commit}
         if result['result']!='OK':
             return result
-        row=next(iter(matching)) if len(matching)==1 else profile
         if row and valid_archive(row[4],row[5],pom):
+            path_verified=True
             if row not in entries:
                 try:
-                    if not matches_maven_artifact(read,maven,pom,row[4]):
-                        return result
+                    path_verified=matches_maven_artifact(read,maven,pom,row[4]) or discover_maven_archive(read,maven,pom)==row[4]
                 except (Unconfirmed,ET.ParseError):
-                    return result
-            result.update(artifact=row[4],artifactDirectory=row[5],repository='https://codeup.aliyun.com/'+repo,ref=ref)
+                    path_verified=False
+            if path_verified:
+                result.update(artifact=row[4],artifactDirectory=row[5])
+        if ('artifact' not in result and prepare and not exact and ref!='HEAD'
+                and valid_app_name(source.get('appName'))):
+            try:
+                archive=discover_maven_archive(read,maven,pom)
+                directory=row[5] if row else 'apps/'+str(app_id)
+                if archive and valid_archive(archive,directory,pom):
+                    result.update(artifact=archive,artifactDirectory=directory,discovered=True)
+            except (Unconfirmed,ET.ParseError):
+                pass
+        if 'artifact' in result:
+            result.update(repository='https://codeup.aliyun.com/'+repo,ref=ref)
+            if prepare:
+                result['registrationKey']=key
         return result
 
 
-def checked_as_jenkins(source):
-    requested={key:source[key] for key in ('url','ref','pom','appId') if key in source}
-    requested.update(requireJar=True,testCatalog=True,prepareTestRegistration=True)
+def valid_app_name(name):
+    return isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}',name)
+
+
+def checked_as_jenkins(source,simulation=False):
+    requested={key:source[key] for key in ('url','ref','pom','appId','appName') if key in source}
+    requested.update(requireJar=True,prepareRegistration=True)
+    requested['simulationCatalog' if simulation else 'testCatalog']=True
     argument=base64.urlsafe_b64encode(json.dumps(requested).encode()).decode('ascii')
     result=subprocess.run(['/sbin/runuser','-u','jenkins','--','/usr/bin/python3','-I',str(Path(__file__).resolve()),argument],
                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=40,check=True)
@@ -388,60 +506,82 @@ def checked_as_jenkins(source):
     return json.loads(line[len(prefix):])
 
 
-def replace_test_catalog(rows):
-    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=str(TEST_CATALOG.parent),delete=False) as temp:
+def replace_catalog(catalog_path,rows):
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=str(catalog_path.parent),delete=False) as temp:
         path=Path(temp.name)
         try:
-            temp.write('# Registered by the TEST instance save workflow.\n')
+            temp.write('# Registered by TheOne after verifying the Git ref and Maven artifact.\n')
             for row in sorted(rows):
                 temp.write('|'.join(row)+'\n')
             temp.flush()
             os.fchmod(temp.fileno(),0o644)
             os.fsync(temp.fileno())
-            os.replace(str(path),str(TEST_CATALOG))
+            os.replace(str(path),str(catalog_path))
         finally:
             if path.exists():
                 path.unlink()
 
 
-def register_test(source,validate=checked_as_jenkins):
+def register_test(source,validate=checked_as_jenkins,return_proof=False):
+    return register_artifact(source,validate,TEST_CATALOG,simulation=False,return_proof=return_proof)
+
+
+def register_simulation(source):
+    return register_artifact(source,lambda request: checked_as_jenkins(request,simulation=True),
+                             SIMULATION_CATALOG,simulation=True,return_proof=True)
+
+
+def register_artifact(source,validate,catalog_path,simulation,return_proof):
     app_id=source.get('appId')
     checked(type(app_id) is int and 0<app_id<10**18,'Invalid application ID')
     repo,ref,pom=coordinates(source)
-    manual=catalog()
-    exact=exact_registrations(manual+catalog(TEST_CATALOG,optional=True),app_id,repo,ref)
-    proposed=profile_for_test(manual,app_id,repo,ref)
-    if len(exact)>1:
+    peer_path=TEST_CATALOG if simulation else SIMULATION_CATALOG
+    try:
+        registration_profile(catalog(),catalog(catalog_path,optional=True),catalog(peer_path,optional=True),
+                             app_id,repo,ref,simulation)
+    except RegistrationConflict:
         return {'result':'REGISTRATION_CONFLICT'}
-    if not exact and not proposed:
-        return {'result':'PROFILE_MISSING'}
     proof=validate(source)
     if proof.get('result')!='OK':
         return proof
-    lock=TEST_CATALOG.with_name(TEST_CATALOG.name+'.lock')
-    with os.fdopen(os.open(str(lock),os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),'w') as handle:
-        fcntl.flock(handle,fcntl.LOCK_EX)
+    with ExitStack() as locks:
+        for path in sorted((catalog_path,peer_path)):
+            lock=path.with_name(path.name+'.lock')
+            handle=locks.enter_context(os.fdopen(os.open(str(lock),os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),'w'))
+            fcntl.flock(handle,fcntl.LOCK_EX)
         manual=catalog()
-        test_rows=catalog(TEST_CATALOG,optional=True)
-        exact=exact_registrations(manual+test_rows,app_id,repo,ref)
-        if len(exact)>1:
+        local=catalog(catalog_path,optional=True)
+        peer=catalog(peer_path,optional=True)
+        exact=exact_registrations(manual+local,app_id,repo,ref)
+        try:
+            row=registration_profile(manual,local,peer,app_id,repo,ref,simulation)
+        except RegistrationConflict:
             return {'result':'REGISTRATION_CONFLICT'}
-        row=next(iter(exact)) if exact else profile_for_test(manual,app_id,repo,ref)
+        archive=proof.get('artifact')
+        directory=proof.get('artifactDirectory')
+        key=proof.get('registrationKey')
+        if not archive or not directory or proof.get('ref')!=ref or proof.get('repository')!='https://codeup.aliyun.com/'+repo:
+            return {'result':'ARTIFACT_UNCONFIRMED'}
         if not row:
-            return {'result':'PROFILE_MISSING'}
-        if (not valid_archive(row[4],row[5],pom) or proof.get('ref')!=ref
-                or proof.get('repository')!='https://codeup.aliyun.com/'+repo
-                or (proof.get('artifact'),proof.get('artifactDirectory'))!=(row[4],row[5])
+            name=source.get('appName')
+            if ref=='HEAD' or not valid_app_name(name) or directory!='apps/'+str(app_id):
+                return {'result':'ARTIFACT_UNCONFIRMED'}
+            row=(str(app_id),name,repo,ref,archive,directory,ssh_key(repo,manual+local+peer))
+        elif (proof.get('discovered') is True and not exact
+              and not exact_registrations(peer,app_id,repo,ref)):
+            row=row[:4]+(archive,)+row[5:]
+        if (not valid_archive(archive,directory,pom) or (archive,directory,key)!=row[4:7]
                 or not re.fullmatch('[a-f0-9]{40}',proof.get('commit') or '')):
             return {'result':'ARTIFACT_UNCONFIRMED'}
-        if exact:
-            return {'result':'ALREADY_REGISTERED'}
-        replace_test_catalog(set(test_rows)|{row})
-        return {'result':'REGISTERED'}
+        if not exact:
+            replace_catalog(catalog_path,set(local)|{row})
+        if return_proof:
+            return {key:value for key,value in proof.items() if key not in ('registrationKey','discovered')}
+        return {'result':'ALREADY_REGISTERED' if exact else 'REGISTERED'}
 
 
 def main():
-    registration=len(sys.argv)==3 and sys.argv[1]=='--register-test'
+    registration=len(sys.argv)==3 and sys.argv[1] in ('--register-test','--register-test-deployment','--register-simulation')
     if (len(sys.argv)!=2 and not registration) or len(sys.argv[-1])>4096:
         print('THEONE_POM_RESULT {"result":"UNCONFIRMED"}')
         return
@@ -449,12 +589,17 @@ def main():
         source=json.loads(base64.urlsafe_b64decode(sys.argv[-1].encode('ascii')))
         if registration:
             checked(os.geteuid()==0,'Registration requires the Jenkins host service account')
-            owner=TEST_CATALOG.parent.lstat()
+            simulation=sys.argv[1]=='--register-simulation'
+            catalog_path=SIMULATION_CATALOG if simulation else TEST_CATALOG
+            owner=catalog_path.parent.lstat()
             checked(stat.S_ISDIR(owner.st_mode) and owner.st_uid==0 and not owner.st_mode&0o022,
-                    'Unsafe TEST catalog directory')
-            result=register_test(source)
+                    'Unsafe registration directory')
+            result=register_simulation(source) if simulation else register_test(
+                source,return_proof=sys.argv[1]=='--register-test-deployment')
         else:
             result=verify(source)
+    except RegistrationConflict:
+        result={'result':'REGISTRATION_CONFLICT'}
     except (Unconfirmed,ValueError,TypeError,AttributeError,ET.ParseError,binascii.Error,OSError,subprocess.SubprocessError):
         result={'result':'UNCONFIRMED'}
     print('THEONE_POM_RESULT '+json.dumps(result,sort_keys=True))

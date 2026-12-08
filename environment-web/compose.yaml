@@ -9,6 +9,26 @@ services:
         NODE_IMAGE: ${NODE_IMAGE:-docker.1ms.run/library/node:22-bookworm-slim}
     container_name: envscope-local
     init: true
+    extra_hosts:
+      - "txdevdb.foryouclub.dev:10.58.9.217"
+      - "txdevredis01.foryouclub.dev:10.58.10.92"
+      - "txdeves.foryouclub.dev:10.58.10.93"
+      - "txdevzk.foryouclub.dev:10.58.10.92"
+      - "txdevdb01.foryouclub.dev:10.58.10.90"
+      - "txdevdb02.foryouclub.dev:10.58.1.216"
+      - "txdevmongo.foryouclub.dev:10.58.10.92"
+      - "txdevredis.foryouclub.dev:10.58.10.92"
+      - "txdevredis02.foryouclub.dev:10.58.10.93"
+      - "txdevkafka.foryouclub.dev:10.58.10.92"
+      - "txdevcanal.foryouclub.dev:10.58.10.92"
+      - "txdevmq.foryouclub.dev:10.58.10.92"
+      - "txdevrbmq.foryouclub.dev:10.58.10.92"
+      - "txdevcfg.foryouclub.dev:10.58.10.92"
+      - "txdevscfg.foryouclub.dev:10.58.140.53"
+      - "txdeverk.foryouclub.dev:10.58.140.53"
+      - "txdevjob01.foryouclub.dev:10.58.10.92"
+      - "txdevelk.foryouclub.dev:10.58.9.221"
+      - "devops.folidaymall.com:10.179.2.152"
     environment:
       ENVSCOPE_ALLOWED_HOSTS: ${ENVSCOPE_ALLOWED_HOSTS:-*}
       ENVSCOPE_DB_HOST: mysql

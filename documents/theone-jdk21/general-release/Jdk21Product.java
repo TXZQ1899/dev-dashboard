@@ -47,6 +47,8 @@ public final class Jdk21Product {
     static final String RESTART = "jdk21_prod_restart";
     static final String STOP = "jdk21_prod_stop";
     static final String TYPE = "jdk21-managed-jar-product";
+    static final String KONG_NONE = "NONE";
+    static final String KONG_CREATE = "CREATE:";
     private static final String RESOURCE = "JDK21-PRODUCT-deploy-";
 
     private Jdk21Product() {}
@@ -97,22 +99,23 @@ public final class Jdk21Product {
                     + "WHERE resource_type_id=? AND is_valid='Y' AND action_type_id IN (1,3,4,6,18,20,24,25)",
                     Integer.class, type) == 8, "JDK 21 生产动作配置重复或缺失");
             String defaultUpstream = null;
+            String managedRoute = null;
             for (Map<String, Object> target : targets) {
                 Long id = number(target, "id");
                 permitted(facade, appId, id);
                 Long vm = number(target, "vm_id");
                 require(db.queryForObject("SELECT COUNT(*) FROM to_vm WHERE id=? AND ip=? AND is_valid='Y'",
                         Integer.class, vm, string(target, "ip")) == 1, "生产实例与目标服务器不匹配");
-                if (target.get("port") == null) {
-                    int port = applicationPort(app.getHttpPort());
-                    if (defaultUpstream == null) {
-                        defaultUpstream = Jdk21TestKong.production().productionUpstream(app.getAppName());
-                    }
-                    target.put("port", port);
-                    target.put("kong_upstreams", defaultUpstream);
+                defaultUpstream = resolveTargetConfig(target, app.getAppName(), app.getHttpPort(), defaultUpstream);
+                String kong = string(target, "kong_upstreams").trim();
+                if (kong.startsWith(KONG_CREATE)) {
+                    String path = kongRoutePath(kong);
+                    require(managedRoute == null || managedRoute.equals(path), "同一应用的生产 Kong CREATE 路径必须一致");
+                    managedRoute = path;
+                } else if (!KONG_NONE.equals(kong)) {
+                    upstreams(kong);
                 }
-                require(number(target, "port") <= 65535, "生产实例端口无效");
-                upstreams(string(target, "kong_upstreams"));
+                target.put("kong_upstreams", kong);
             }
             List<Long> resources = new ArrayList<Long>();
             for (Map<String, Object> target : targets) {
@@ -275,6 +278,17 @@ public final class Jdk21Product {
                 && code.matches("[0-9]{8}-[0-9]{6}-" + app + "-[A-Za-z0-9_.-]+");
     }
 
+    static String resolveTargetConfig(Map<String, Object> target, String appName, String declaredPort, String defaultUpstream) {
+        if (target.get("port") == null) target.put("port", applicationPort(declaredPort));
+        long port = number(target, "port");
+        require(port > 0 && port <= 65535, "生产实例端口无效");
+        if (target.get("kong_upstreams") == null) {
+            if (defaultUpstream == null) defaultUpstream = Jdk21TestKong.production().productionUpstream(appName);
+            target.put("kong_upstreams", defaultUpstream);
+        }
+        return defaultUpstream;
+    }
+
     private static int applicationPort(String declaredPort) {
         require(declaredPort != null && declaredPort.matches("[1-9][0-9]{0,4}"), "应用信息缺少有效的 HTTP 端口");
         int port = Integer.parseInt(declaredPort);
@@ -292,6 +306,13 @@ public final class Jdk21Product {
         require(names.size() <= 12 && new LinkedHashSet<String>(names).size() == names.size(),
                 "生产 Kong upstream 配置过多或有重复");
         return names;
+    }
+
+    static String kongRoutePath(String config) {
+        String path = config.substring(KONG_CREATE.length());
+        require(path.length() <= 255 && path.matches("(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+"),
+                "生产 Kong CREATE 需要明确的非根路由路径，例如 CREATE:/my-app");
+        return path;
     }
 
     static String planSteps(List<Long> resources) {
@@ -340,6 +361,23 @@ public final class Jdk21Product {
         resource.setUpdateTime(resource.getCreateTime());
         resource.setCreatorId(user);
         return SpringUtil.getBean(SceneResourceService.class).save(resource).getId();
+    }
+
+    public static void initializeScaledNodes(List<OpsAppDeployEntity> nodes, OpsAppEntity app, EnvTypes env) {
+        if (!GeneralJdk21.enabled() || env != EnvTypes.PRODUCT || nodes == null || nodes.isEmpty()
+                || app == null || app.getId() == null || RequestContextHolder.getRequestAttributes() == null) return;
+        Long user = UserUtil.getCurrentRequestUserId();
+        if (user == null || user <= 0) return;
+        Long appId = app.getId();
+        JdbcTemplate db = Jdk21TestDeployment.db();
+        if (!hasJdk21Archive(db, appId)) return;
+        Long scene = Jdk21ResourceProperties.scene(db, "PRODUCT");
+        Long type = Jdk21ResourceProperties.type(db, TYPE);
+        for (OpsAppDeployEntity node : nodes) {
+            require(node != null && node.getId() != null && node.getVmId() != null && appId.equals(node.getAppId())
+                    && "PRODUCT".equals(node.getAppEnv()), "无法确认新增生产节点的参数绑定");
+            prepareResource(db, appId, scene, type, node.getId(), node.getVmId(), user);
+        }
     }
 
     public static Long configuration(Long app, Long deploy, boolean create) {
@@ -518,10 +556,12 @@ public final class Jdk21Product {
         if (rows == null) return result;
         JdbcTemplate db = Jdk21TestDeployment.db();
         boolean hasArchive = hasJdk21Archive(db, appId);
+        OpsAppEntity app = hasArchive ? GeneralJdk21.findApp(appId) : null;
         for (int i = 0; i < rows.size(); i++) {
             JSONObject row = rows.getJSONObject(i);
             Long deploy = row.getLong("deployId");
             if (hasArchive && deploy != null && deploy > 0) {
+                if (app != null) Jdk21DeploymentLinks.attachProduct(db, app, deploy, row);
                 JSONArray links = row.getJSONArray("resourceLinks");
                 if (links == null) links = new JSONArray();
                 JSONObject link = new JSONObject();

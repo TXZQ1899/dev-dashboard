@@ -5,8 +5,8 @@ import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { formatBeijingTime } from '@/lib/datetime';
 
-type File = { id: string; group: string; source: string; path: string; file: string; size: number; namespace: string; nacosGroup: string; profile: string };
-type Snapshot = { name: string; appId: string; status: string; snapshotVersion: string; branch: string; module: string; modifiedAt: number; warnings: string[]; notes: string[]; files: File[] };
+type File = { id: string; group: string; source: string; path: string; file: string; size: number; namespace: string; nacosGroup: string; profile: string; branch?: string; environments?: string[] };
+type Snapshot = { name: string; appId: string; status: string; snapshotVersion: string; branch: string; module: string; modifiedAt: number; warnings: string[]; notes: string[]; files: File[]; environmentSources?: Record<string, {branch: string; module: string; basis: string}> };
 type Content = { content: string; truncated: boolean };
 type Job = { id?: string; status: string; appId?: string; startedAt?: string; finishedAt?: string; error?: string; current?: { phase?: string }; result?: { error?: string; reason?: string } };
 type JobState = { job: Job; batchStatus: string };
@@ -30,6 +30,7 @@ export function SavedApplicationConfig({ appId }: { appId: string }) {
   const [starting, setStarting] = useState(false);
   const [revision, setRevision] = useState(0);
   const finished = useRef('');
+  const environmentSources = Object.entries(snapshot?.environmentSources || {});
   useEffect(() => {
     const controller = new AbortController();
     fetch(`/api/catalog/application-config?appId=${encodeURIComponent(appId)}`, { cache: 'no-store', signal: controller.signal })
@@ -87,7 +88,8 @@ export function SavedApplicationConfig({ appId }: { appId: string }) {
     {error && <p className="check-error" role="alert">{error}</p>}
     {!snapshot && !error && <output>正在读取应用配置…</output>}
     {snapshot && <>
-      <p className="check-note">应用 ID：{snapshot.appId} · 保存时间：{formatBeijingTime(snapshot.modifiedAt * 1000, '—')} · 应用快照：{snapshot.snapshotVersion || '未知'} · 分支：{snapshot.branch || '未知'} · Maven 模块：{snapshot.module || '未知'}</p>
+      <p className="check-note">应用 ID：{snapshot.appId} · 保存时间：{formatBeijingTime(snapshot.modifiedAt * 1000, '—')} · 应用快照：{snapshot.snapshotVersion || '未知'}{!environmentSources.length && ` · 分支：${snapshot.branch || '未知'} · Maven 模块：${snapshot.module || '未知'}`}</p>
+      {environmentSources.map(([env, source]) => <p key={env} className="check-note">{env} · 分支 {source.branch} · Maven 模块 {source.module} · {source.basis}</p>)}
       <p className="check-note">展示最近一次成功保存的仓库及 Nacos 配置，按文件所属 profile 分组；不代表当前运行实例的生效配置。密码明文显示，常见令牌和私钥会遮盖。</p>
       {snapshot.status === 'partial' && <p className="check-note">本次保存部分完成，请查看下方说明。</p>}
       {[...snapshot.warnings, ...snapshot.notes].map((item, i) => <p className="check-note" key={i}>{item}</p>)}
@@ -98,7 +100,7 @@ export function SavedApplicationConfig({ appId }: { appId: string }) {
         {groups.map((group) => <TabsContent value={group} key={group}>
           {!snapshot.files.some((f) => f.group === group) && <p>该分类暂无配置文件。</p>}
           <div className="check-config-list">{snapshot.files.filter((f) => f.group === group).map((file) => <details className="check-file" key={file.id} onToggle={(event) => { if (event.currentTarget.open) void load(file); }}>
-            <summary>{file.path}<small>{file.source === 'nacos' ? `Nacos · namespace: ${file.namespace || '默认'} · Group: ${file.nacosGroup || '默认'}` : '仓库'} · {file.size} 字节 · 保存路径：{file.file}</small></summary>
+            <summary>{file.path}<small>{file.source === 'nacos' ? `Nacos · namespace: ${file.namespace || '默认'} · Group: ${file.nacosGroup || '默认'}` : '仓库'}{file.branch && ` · ${file.environments?.join(' / ')} · ${file.branch}`} · {file.size} 字节 · 保存路径：{file.file}</small></summary>
             {loading[file.id] && <output>正在读取配置内容…</output>}
             {fileErrors[file.id] && <p role="alert">{fileErrors[file.id]} <button type="button" onClick={() => void load(file)}>重试</button></p>}
             {contents[file.id] && <><pre>{contents[file.id].content || '文件为空'}</pre>{contents[file.id].truncated && <p>文件较大，仅展示前 256 KiB 的内容。</p>}</>}

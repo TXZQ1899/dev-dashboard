@@ -13,9 +13,12 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 
 import java.math.BigDecimal;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static com.lvmama.ops.deploy.extra.Jdk21TestDeployment.require;
 
@@ -44,7 +47,9 @@ final class Jdk21TestKong {
         String upstreamName = serviceName + "-upstream";
         try {
             JSONObject service = get("/services/" + serviceName);
-            require(service != null && upstreamName.equals(service.getString("host")),
+            require(service != null, "生产 Kong Service 不存在：" + serviceName
+                    + "。无需接入 Kong 时配置 NONE，需要首次接入时配置 CREATE:/访问路径");
+            require(upstreamName.equals(service.getString("host")),
                     "生产 Kong Service 未绑定应用 upstream：" + serviceName);
             JSONObject upstream = get("/upstreams/" + upstreamName);
             require(upstream != null && upstreamName.equals(upstream.getString("name")),
@@ -85,6 +90,40 @@ final class Jdk21TestKong {
             require(current != null && current.intValue() == restore, "Kong 未确认挂流 " + endpoint);
         }
         return "PushIn 已确认 " + upstream + " 的 target " + endpoint + " 已挂流，权重 " + current;
+    }
+
+    String updateManagedProduction(String app, String context, String publicPath, String ip, int port,
+                                   String action, boolean provision) {
+        String name = "prod-" + app;
+        String upstream = name + "-upstream";
+        String upstreamPath = "/upstreams/" + upstream;
+        String servicePath = "/services/" + name;
+        JSONObject state = get(upstreamPath);
+        JSONObject service = get(servicePath);
+        JSONObject route = get("/routes/" + name + "-route");
+        validateService(service, upstream, context);
+        require(service == null || Integer.valueOf(80).equals(service.getInteger("port")),
+                "现有生产 Kong Service 的端口不匹配：" + name);
+        if (route != null) validateManagedRoute(route, service, publicPath);
+
+        if (!provision) {
+            require(state != null && service != null && route != null, "生产 Kong 接入配置不完整：" + name);
+        }
+        if (route == null && !"pull-out".equals(action)) requireAvailablePath(name + "-route", publicPath);
+        List<String> upstreams = Collections.singletonList(upstream);
+        if (!"push-in".equals(action)) {
+            if (state == null) return "生产 Kong upstream 尚未创建，待健康检查通过后接入 " + name;
+            return updateProduction(upstreams, ip, port, action);
+        }
+        if (state == null) createUpstream(upstream);
+        if (service == null) {
+            service = createService(name, upstream, context);
+            validateService(service, upstream, context);
+            require(Integer.valueOf(80).equals(service.getInteger("port")), "生产 Kong Service 的端口不匹配：" + name);
+        }
+        String result = updateProduction(upstreams, ip, port, action);
+        if (route == null) validateManagedRoute(createRoute(name, publicPath), service, publicPath);
+        return result + "，已确认生产 Kong Route " + publicPath;
     }
 
     String updateProduction(List<String> upstreams, String ip, int port, String action) {
@@ -149,30 +188,42 @@ final class Jdk21TestKong {
         if (route != null) validateRoute(route, service, publicPath);
 
         if (upstreamState == null) {
-            JSONObject item = new JSONObject();
-            item.put("name", upstream);
-            create("/upstreams", "/upstreams/" + upstream, item);
+            createUpstream(upstream);
         }
         if (service == null) {
-            JSONObject item = new JSONObject();
-            item.put("name", name);
-            item.put("protocol", "http");
-            item.put("host", upstream);
-            item.put("port", 80);
-            item.put("path", context);
-            service = create("/services", servicePath, item);
+            service = createService(name, upstream, context);
             validateService(service, upstream, context);
         }
         if (route == null) {
-            JSONObject item = new JSONObject();
-            item.put("name", routeName);
-            item.put("strip_path", true);
-            JSONArray paths = new JSONArray();
-            paths.add(publicPath);
-            item.put("paths", paths);
-            route = create(servicePath + "/routes", routePath, item);
-            validateRoute(route, service, publicPath);
+            validateRoute(createRoute(name, publicPath), service, publicPath);
         }
+    }
+
+    private void createUpstream(String upstream) {
+        JSONObject item = new JSONObject();
+        item.put("name", upstream);
+        create("/upstreams", "/upstreams/" + upstream, item);
+    }
+
+    private JSONObject createService(String name, String upstream, String context) {
+        JSONObject item = new JSONObject();
+        item.put("name", name);
+        item.put("protocol", "http");
+        item.put("host", upstream);
+        item.put("port", 80);
+        item.put("path", context);
+        return create("/services", "/services/" + name, item);
+    }
+
+    private JSONObject createRoute(String name, String publicPath) {
+        String routeName = name + "-route";
+        JSONObject item = new JSONObject();
+        item.put("name", routeName);
+        item.put("strip_path", true);
+        JSONArray paths = new JSONArray();
+        paths.add(publicPath);
+        item.put("paths", paths);
+        return create("/services/" + name + "/routes", "/routes/" + routeName, item);
     }
 
     private static void validateService(JSONObject service, String upstream, String context) {
@@ -188,6 +239,29 @@ final class Jdk21TestKong {
         require(service != null && service.getString("id") != null && owner != null
                 && service.getString("id").equals(owner.getString("id")) && paths != null && paths.contains(path)
                 && Boolean.TRUE.equals(route.getBoolean("strip_path")), "现有 Kong Route 与应用 Service 或路径不匹配");
+    }
+
+    private static void validateManagedRoute(JSONObject route, JSONObject service, String path) {
+        validateRoute(route, service, path);
+        require(route.getJSONArray("paths").size() == 1, "现有生产 Kong Route 的路径配置不匹配：" + path);
+    }
+
+    private void requireAvailablePath(String routeName, String path) {
+        String offset = null;
+        Set<String> offsets = new HashSet<String>();
+        do {
+            JSONObject page = offset == null ? get("/routes?size=1000") : get("/routes?size=1000&offset={offset}", offset);
+            JSONArray routes = page == null ? null : page.getJSONArray("data");
+            require(routes != null, "无法核对生产 Kong Route 清单");
+            for (int i = 0; i < routes.size(); i++) {
+                JSONObject route = routes.getJSONObject(i);
+                JSONArray paths = route.getJSONArray("paths");
+                require(routeName.equals(route.getString("name")) || paths == null || !paths.contains(path),
+                        "生产 Kong 路径已用于其他 Route：" + path);
+            }
+            offset = page.getString("offset");
+            require(offset == null ? page.getString("next") == null : offsets.add(offset), "无法完整核对生产 Kong Route 清单");
+        } while (offset != null);
     }
 
     private Integer activeWeight(String path, String endpoint) {
@@ -225,7 +299,7 @@ final class Jdk21TestKong {
         JSONObject response = get(path + "?size=1000");
         JSONArray page = response == null ? null : response.getJSONArray("data");
         require(page != null && response.getString("next") == null && response.getString("offset") == null,
-                "无法完整核对 TEST Kong 的 target 清单");
+                "无法完整核对 Kong 的 target 清单");
         return page;
     }
 
@@ -243,13 +317,13 @@ final class Jdk21TestKong {
             if (error.getStatusCode().value() != 409) throw error;
         }
         JSONObject existing = get(item);
-        require(existing != null, "TEST Kong 未确认创建 " + item);
+        require(existing != null, "Kong 未确认创建 " + item);
         return existing;
     }
 
-    private JSONObject get(String path) {
+    private JSONObject get(String path, Object... variables) {
         try {
-            return JSON.parseObject(http.getForObject(admin + path, String.class));
+            return JSON.parseObject(http.getForObject(admin + path, String.class, variables));
         } catch (HttpClientErrorException error) {
             if (error.getStatusCode().value() == 404) return null;
             throw error;

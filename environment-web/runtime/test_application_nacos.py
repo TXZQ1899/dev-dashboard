@@ -185,33 +185,11 @@ class NacosTests(unittest.TestCase):
                          [('one', 'BIZ', 'business'), ('two', 'BIZ', 'business'), ('ambiguous:thing', 'BIZ', 'business')])
         self.assertEqual(warnings, [])
 
-    def test_group_lookup_keeps_colon_and_requires_unique_complete_result(self):
-        config = {'address':'192.0.2.1:8848', 'dataId':'service:variant', 'group':'',
-                  'namespace':'ns', 'username':'', 'password':''}
-        class Response:
-            def __init__(self, data): self.data = data
-            def __enter__(self): return self
-            def __exit__(self, *args): pass
-            def read(self, size): return self.data
-        class Opener:
-            def __init__(self, data): self.data = data
-            def open(self, url, timeout): self.url = url; return Response(self.data)
-        import json
-        rows = [{'dataId':'service:variant', 'group':'BIZ', 'tenant':'ns'}]
-        opener = Opener(json.dumps({'totalCount':1, 'pageItems':rows}).encode())
-        with patch.object(nacos, 'build_opener', return_value=opener):
-            resolved = nacos.resolve_group(config)
-        self.assertEqual(resolved['group'], 'BIZ')
-        self.assertIn('dataId=service%3Avariant', opener.url)
-        rows.append({'dataId':'service:variant', 'group':'OTHER', 'tenant':'ns'})
-        for result in ({'totalCount':2, 'pageItems':rows}, {'totalCount':3, 'pageItems':rows}):
-            with patch.object(nacos, 'build_opener', return_value=Opener(json.dumps(result).encode())):
-                with self.assertRaises(ValueError): nacos.resolve_group(config)
-
-    def test_business_declarations_keep_all_literal_ids_without_group(self):
+    def test_business_declarations_default_undeclared_group(self):
         sample = YAML.replace('  dataId:', '  nacosUrl: 192.0.2.20:8848\n  namespace: business\n  dataId:')
         resolved, warnings = nacos.business_declarations(sample)
-        self.assertEqual([(x['dataId'], x['group']) for x in resolved], [('unrelated:one', ''), ('unrelated:two', '')])
+        self.assertEqual([(x['dataId'], x['group']) for x in resolved],
+                         [('unrelated:one', 'DEFAULT_GROUP'), ('unrelated:two', 'DEFAULT_GROUP')])
         self.assertEqual(warnings, [])
 
     def test_business_fetches_continue_after_one_failure(self):
@@ -228,19 +206,16 @@ class NacosTests(unittest.TestCase):
         self.assertEqual(len(result['files']), 3)
         self.assertTrue(any('one；HTTP 404' in w for w in result['warnings']))
 
-    def test_business_group_lookup_and_catalogue(self):
+    def test_business_catalogue_uses_default_group(self):
         sample = YAML.replace('  dataId:', '  nacosUrl: 192.0.2.20:8848\n  namespace: business\n  dataId:')
         result = {'files':[{'id':'a','kind':'config','path':'/a/b/application.yml'}], 'warnings':[]}
-        def resolve(config): return config | {'group':'BIZ'} if not config['group'] else config
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(files, 'read_file', return_value={'content':sample, 'truncated':False}), \
-             patch.object(nacos, 'resolve_group', side_effect=resolve), \
              patch.object(nacos, 'fetch', return_value=b'key: value'):
             files.collect_nacos(None, {}, result, directory)
         paths = [e['path'] for e in result['files']]
-        self.assertTrue(any('BIZ / unrelated:one' in p for p in paths))
-        self.assertTrue(any('BIZ / unrelated:two' in p for p in paths))
-        self.assertTrue(any('唯一匹配' in w for w in result['warnings']))
+        self.assertTrue(any('DEFAULT_GROUP / unrelated:one' in p for p in paths))
+        self.assertTrue(any('DEFAULT_GROUP / unrelated:two' in p for p in paths))
 
     def test_fetch_builds_bounded_api_request(self):
         config = nacos.declaration(YAML)
@@ -261,6 +236,27 @@ class NacosTests(unittest.TestCase):
         self.assertIn('tenant=test-namespace', opener.url)
         self.assertEqual(opener.timeout, 5)
         with self.assertRaises(ValueError): nacos.fetch(config | {'address':'http://host:8848/other'})
+
+    def test_timeout_errors_are_labeled_connection_timeout(self):
+        from urllib.error import URLError
+        config = nacos.declaration(YAML)
+        class DirectOpener:
+            def open(self, url, timeout): raise TimeoutError('timed out')
+        class WrappedOpener:
+            def open(self, url, timeout): raise URLError(TimeoutError('timed out'))
+        class RefusedOpener:
+            def open(self, url, timeout): raise URLError(ConnectionRefusedError())
+        for opener in (DirectOpener(), WrappedOpener()):
+            with patch.object(nacos, 'build_opener', return_value=opener):
+                with self.assertRaises(ValueError) as raised: nacos.fetch(config)
+            self.assertEqual(str(raised.exception), 'Nacos 连接超时')
+        with patch.object(nacos, 'build_opener', return_value=RefusedOpener()):
+            with self.assertRaises(ValueError) as raised: nacos.fetch(config)
+        self.assertEqual(str(raised.exception), 'Nacos 连接、认证或响应解析失败')
+        login = config | {'username':'user', 'password':'pass'}
+        with patch.object(nacos, 'build_opener', return_value=DirectOpener()):
+            with self.assertRaises(ValueError) as raised: nacos.client(login)
+        self.assertEqual(str(raised.exception), 'Nacos 连接超时')
 
     def test_catalogue_persists_and_previews_redacted(self):
         entry = {'id':'a', 'kind':'config', 'path':'/app/WEB-INF/classes/application-prod.yml'}

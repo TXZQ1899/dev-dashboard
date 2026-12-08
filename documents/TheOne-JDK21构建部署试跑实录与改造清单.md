@@ -204,6 +204,8 @@ TheOne 全局配置键 `kongApi_url_test` 为 `http://devops.folidaymall.com/kon
 
 旧卡片的查看项是 `Jenkins`、`JksJob`、`Log`、`Port`、`Status`、`r` 和 `p`。JDK 21 的托管资源使用独立的资源编号，卡片现在按实例绑定补齐这些入口。`Jenkins` 使用该实例已确认的构建号，无 Jenkins 回执时显示对应的 Deploy 步骤日志。`Log` 指向该环境 JAR 运行目录的标准输出，`Status` 指向应用登记端口和路径下的健康检查。没有生成资源前不显示对应的资源入口。用应用 `1508` 的两个测试目标和一个仿真目标验证了实际链接及前端渲染。 [链接绑定](theone-jdk21/general-release/Jdk21DeploymentLinks.java)
 
+2026 年 12 月 8 日，生产 JDK 21 卡片按实例已发布的资源和制品补齐上述查看入口，保留「JDK 21 参数」。副本重启后，用 `fosun-legacy-adapter` 的生产实例 `19572` 和 `19573` 验证两个弹窗及 `p`、`r` 的资源绑定。Log 打开实例的标准输出查看器，`.156` 的 Status 返回 `UP`。资源列表响应曾因副本 Nginx 的 `proxy_temp` 所有者与 worker 不一致而中断，修复目录所有者后复测通过。类文件的回退备份位于副本 `/opt/devops-jdk21-lab/releases/jdk21-prod-view-links.zcrvmQTl/previous/`。
+
 `p` 入口沿用 TheOne 原生资源属性表单。JDK 21 的测试和仿真资源类型都登记了旧版 `springboot` 的 41 个有效字段。新增兼容字段定义的默认值为空，实例保存后的有效值可供自定义步骤引用。内置部署动作从当前资源的 `propNameValues` 读取 `Xms` 和 `Xmx`。`Start` 和重启使用堆大小，留空时使用 JDK 默认初始堆或目标机原有配置。运行校验拒绝 `Xms > Xmx`，配置摘要包含非空堆大小覆盖项。 [属性登记](theone-jdk21/general-release/resource-properties.sql) · [执行器](theone-jdk21/general-release/target.sh)
 
 旧 App 资源 `38421` 使用 `springboot`（类型 `70`）的 41 个共用属性定义。`app-api`、`app-admin` 和 `fotour-sync` 的旧测试资源均复用这一定义，端口和 JVM 堆大小按部署资源保存。旧仿真 `spring-boot-fangzhen`（类型 `120`）有 40 个属性，其中 39 个与类型 `70` 同名。JDK 21 测试和仿真属性页复用了 `Xms`、`Xmx` 的名称与语义。端口、context 和 profile 由目标机启动配置提供，Jenkins 作业由 JDK 21 构建服务提供。随附清单记录旧测试定义的属性 ID、名称及各类型中的同名登记情况。 [App 属性定义清单](theone-jdk21/general-release/legacy-app-property-definitions.tsv) · [原属性页](http://devops.folidaymall.com/theone-web/sceneResourceProp/listConfigValue?sceneResourceId=38421)
@@ -301,11 +303,15 @@ JDK 21 仿真卡片按实例最近一次部署计划中每个步骤的最新执�
 
 副本的应用级「生产部署」、线上卡片「部署」和「选版本部署」在 `OpsAppDeployFacade` 解析版本后进入同一套判断。已登记且完成仿真 `PushIn` 的 JDK 21 JAR 使用生产资源类型 `jdk21-managed-jar-product`。旧制品继续通过原执行器。跨应用批量发布遇到 JDK 21 制品时，按应用单独选择生产版本。
 
-生产计划先执行一次 `rsync center`，将选中的归档从 `sim` 提升到 `prod`，校验归档身份、Manifest 和 SHA-256。之后在所有目标机依次执行 `Install → Sync Status`。所有目标机准备完成后，逐台执行 `PullOut → Stop → Start → Status → PushIn`。生产流水线复用已归档 JAR，Kong 只更新配置中既有 upstream 的实例权重。每台挂流通过后记录该实例版本，所有选中实例通过后登记线上版本。
+生产计划先执行一次 `rsync center`，将选中的归档从 `sim` 提升到 `prod`，校验归档身份、Manifest 和 SHA-256。之后在所有目标机依次执行 `Install → Sync Status`。所有目标机准备完成后，逐台执行 `PullOut → Stop → Start → Status → PushIn`。生产流水线复用已归档 JAR，并按实例配置执行 Kong 操作。每台通过 PushIn 后记录实例版本，所有选中实例通过后登记线上版本。
 
 生产动作日志使用新版站点的专用构建日志目录。路由按生产计划、运行编号、资源和动作核对绑定，确保执行器在创建第一步日志时使用站点服务账号可写的目录。
 
-生产实例可在 `ops_jdk21_product_config` 指定端口和已有 Kong upstream。没有实例配置时，发布读取应用信息中的 HTTP 端口，并核对生产 Service `prod-<应用>` 绑定已有的 `prod-<应用>-upstream`。首次发布时，缺少 target 的实例通过健康检查后由 PushIn 添加。
+生产实例在 `ops_jdk21_product_config` 按 `deploy_id` 设置 `kong_upstreams`。已有网关绑定填 upstream 名称，多个名称用逗号分隔。无需接入的实例只填 `kong_upstreams=NONE`，部署、重启和停止均跳过 Kong 操作。`port` 是独立的监听端口覆盖项，留空时使用应用登记的 HTTP 端口。首次接入并采用路径路由的实例填 `CREATE:/入口路径`。显式路径须经确认，同一应用的选中实例使用相同的入口路径。发布在实例通过健康检查后的 PushIn 步骤补齐 `prod-<应用>-upstream`、`prod-<应用>` Service、实例 IP 和端口对应的 Target，以及 `prod-<应用>-route`，并核对已有资源的绑定和路径。未提供 Kong 实例配置时，发布核对 `prod-<应用>` 绑定已有的 `prod-<应用>-upstream`。
+
+2026 年 12 月 8 日，Kong 配置补丁发布到副本。应用 `1917`（`fosun-legacy-adapter`）的生产实例 `19572` 和 `19573` 均配置端口 `7001` 和 `kong_upstreams=NONE`，由生产提交从实例配置表读取。副本使用实际 Java 7 和应用依赖完成编译、模拟网关回归，并在重启后核对登录入口及实例配置。发布和回退文件保存在副本 `/opt/devops-jdk21-lab/releases/jdk21-prod-kong.wg5mDlmn/`。本次验证未提交生产部署。
+
+同日将实例端口覆盖改为可选，并清空上述两条 `NONE` 配置的 `port`。重启后使用生产提交的目标查询及配置解析逻辑复核，两个实例只配置 `NONE` 即可跳过 Kong，应用启动端口仍从应用信息解析为 `7001`。更新及回退文件位于副本 `/opt/devops-jdk21-lab/releases/jdk21-kong-port.2fxyn1pd/`。
 
 生产卡片的「JDK 21 参数」可在发布前初始化独立的 TheOne 参数页。按同一生产部署的旧资源显示原属性说明，并将可继承的值和实例说明填入系统生成的空行，保留新页已编辑的内容。旧密码及含凭据的内容留在原资源。执行器读取 `Xms`、`Xmx` 和显式设置的 Nacos 配置中心及服务注册参数，Nacos 参数由生产配置确认后填写。
 
@@ -313,13 +319,19 @@ JDK 21 仿真卡片按实例最近一次部署计划中每个步骤的最新执�
 
 生产的 `Xss` 和 `AddOpens` 在 Install 写入运行配置，随配置副本生效。测试和仿真的内置执行器从参数页读取 `Xms`、`Xmx`，并沿用目标机运行配置。端口、路径、profile、制品位置和网关由应用信息及发布流程提供。
 
+生产模板的 `other-app-params` 接受 `name=value`，例如 `dubbo.registry.address=zookeeper://10.179.4.245:2181，parameter2=aaa`。`other-jvm-params` 接受 GC、内存比例和 Heap Dump 的 `-XX` 选项内容，例如 `HeapDumpPath=/opt/theone-jdk21/product/19572/fosun-legacy-adapter/logs，MaxRAMPercentage=50.0，+UseG1GC`。两个字段均以半角或全角逗号分隔。Install 将应用参数放在 `-jar` 后，将 JVM 参数放在 `-jar` 前，并把两组参数保存到当次配置副本。参数页的新值随下一次完整发布生效，实例重启继续使用已发布的配置副本。显式选择 GC 时替换默认 G1。已显式配置 `Xmx` 时，最大堆大小由 `Xmx` 决定。
+
+应用切换到 JDK 21 后，测试和仿真实例在保存迁移配置时按共享模板生成参数页，生产实例通过「JDK 21 参数」从同一份模板生成参数页。`other-app-params` 和 `other-jvm-params` 的初值为空，由各实例独立填写。生产发布读取这两个字段，测试和仿真发布沿用目标机运行配置。模板更新保留已存在的实例值。
+
+2026 年 12 月 8 日，参数处理类和目标脚本发布到 TheOne 副本，三种环境登记了两个模板字段。经实例绑定核验后，将当前已生效的生产 Dubbo 地址登记到资源 `38598`、`38599` 的 `other-app-params`。两页的 `other-jvm-params` 均为空。生产 Install 参数生成器从两个资源实际读出生产 Dubbo 覆盖值。隔离测试验证完整部署生成新配置副本，重启在下一次发布完成前仍读取原有生效副本。副本的回退备份位于 `/opt/devops-jdk21-lab/releases/jdk21-extra-parameters.icadAhr6/previous/`。
+
 本次补丁让 JDK 21 Jar 实例默认按生产模板顺序展示参数，切换到 JDK 21 时从同应用同环境的旧资源继承匹配字段。参数页的 `version_code` 根据该应用最近的生产部署记录读取，在生产 PushIn 成功后同步到该应用的 JDK 21 资源。缺少可确认版本或最近的记录有分歧时留空。`phoenix-product` 的四个现有资源已回填 `20261203-090410-1508-master-tangwei1`。自动回填和通用模板已在副本的独立目录完成 Java 7 编译与只读版本校验，等待加载补丁。
 
 生产选版本部署要求 TheOne 当前会话已通过登录认证，并校验实例发布权限。仅从「下次自动登录」恢复身份时，页面提供「去登录」入口；登录完成后需重新选择版本并提交。
 
 Install 根据参数页、已选端口和应用访问路径在目标机生成 `/etc/theone-jdk21/product/<deployId>/<应用>/{runtime.env,port,context}`，提交部署时允许目标目录尚未存在。运行使用该次 Install 保存的启动配置副本。同一次动作重试复用该副本，恢复旧版本时使用上次成功发布的配置。首次安装复用制品库公共运行模板，默认 `JAVA21_HOME=/opt/jdk-21`，启动时固定 `prod` profile。端口已被旧 Tomcat 或旧 JVM 占用时会在摘流前停止，需先完成旧运行时交接。
 
-生产启动 JAR 写入 `/var/www/webapps/<应用>/<应用>-exec.jar`，Java 的 `-jar` 参数也使用该路径。实例仍在自身发布目录保存制品和回退状态。切换前可按原目录识别已托管的旧进程，并核对标准目录中已有 JAR 与该实例当前制品一致；标准目录绑定到唯一生产部署 ID。
+生产启动 JAR 写入 `/var/www/webapps/<运行名>/<运行名>-exec.jar`，Java 的 `-jar` 参数也使用该路径。运行名默认使用应用登记名。应用 `fosun-legacy-adapter` 的生产运行名为 `fosun-legacy-adapter-service`，按应用统一解析。制品和发布记录仍以应用 ID `1917` 关联。实例在自身发布目录保存制品和回退状态。切换前按启动路径、监听 PID 和健康状态识别旧进程，标准目录绑定到唯一生产部署 ID。
 
 已完成 JDK 21 发布的生产实例可从卡片重启或停止。重启复用该实例已发布的制品和启动配置，依次执行摘流、停止、启动和健康检查后挂流。停止执行摘流和停止，保留已发布版本和配置，便于随后重启。卡片在已有操作运行时禁用重复操作。
 

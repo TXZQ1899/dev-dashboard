@@ -19,8 +19,11 @@ esac
 
 catalogs=(/etc/jenkins/jdk21-jar-apps.conf)
 test_catalog=/etc/jenkins/jdk21-jar-test-apps.conf
+simulation_catalog=/etc/jenkins/jdk21-jar-simulation-apps.conf
 if [[ $JOB_NAME == JDK_21_Jar_TEST && -f $test_catalog ]]; then
     catalogs+=("$test_catalog")
+elif [[ $JOB_NAME == JDK_21_Jar_SIMULATION && -f $simulation_catalog ]]; then
+    catalogs+=("$simulation_catalog")
 fi
 case ${GIT_URL:-} in
     https://codeup.aliyun.com/*) requested_repo=${GIT_URL#https://codeup.aliyun.com/} ;;

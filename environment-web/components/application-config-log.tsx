@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { formatBeijingTime } from '@/lib/datetime';
 
-type Event = { time: string; event: string; appId?: string; name?: string; phase?: string; status?: string; path?: string; errorKind?: string; page?: number; count?: number; elapsedMs?: number; completed?: number; total?: number };
+type Event = { time: string; event: string; appId?: string; name?: string; phase?: string; status?: string; path?: string; errorKind?: string; page?: number; count?: number; elapsedMs?: number; completed?: number; total?: number; server?: string; namespace?: string; group?: string; dataId?: string; profile?: string };
 type Log = { events: Event[]; truncated: boolean };
 const labels: Record<string, string> = {
   task_start:'同步开始 / 继续', task_finish:'同步结束', task_error:'同步中断', phase:'进入阶段', app_finish:'应用处理结束',
@@ -20,6 +20,8 @@ export function formatConfigLog(event: Event): string {
   parts.push(labels[event.event] || event.event);
   if (event.phase) parts.push(event.phase);
   if (event.path) parts.push(event.path);
+  if (event.dataId) parts.push([event.server, event.namespace, event.group, event.dataId].filter(Boolean).join(' / '));
+  if (event.profile) parts.push(`profile ${event.profile}`);
   if (event.page != null) parts.push(`第 ${event.page} 页`);
   if (event.count != null) parts.push(`${event.count} 条`);
   if (event.elapsedMs != null) parts.push(`耗时 ${(event.elapsedMs / 1000).toFixed(2)} 秒`);
@@ -52,5 +54,6 @@ export function ApplicationConfigLog() {
     {error && <p role="alert">{error}</p>}
     {log?.truncated && <small>仅展示最近日志，较早记录已省略。</small>}
     <pre aria-live="polite">{log?.events.length ? [...log.events].reverse().map(formatConfigLog).join('\n') : '暂无详细日志；旧版本运行的任务不会产生这些记录。'}</pre>
+    <a className="settings-hint" href="/api/settings/application-config-sync/nacos-unreachable" download="nacos-unreachable.csv">下载 Nacos 不可达清单（CSV，含应用、模块、配置文件和地址）</a>
   </div>;
 }

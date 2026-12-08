@@ -177,6 +177,7 @@ def scan(data, app_id, environment):
         app_name = manifest.get('name') or (match.group(1) if match else app_dir.name)
         app_id_found = str(manifest.get('appId') or (match.group(2) if match else ''))
         entries = {item.get('file'): item for item in manifest.get('files', []) if isinstance(item, dict)}
+        scoped = isinstance(manifest.get('environmentSources'), dict)
         discovered = []
         def onerror(exc):
             config_errors.append('目录遍历失败 %s：%s' % (app_dir.name, type(exc).__name__))
@@ -189,6 +190,8 @@ def scan(data, app_id, environment):
             rel = path.relative_to(app_dir).as_posix()
             parts = Path(rel).parts
             item = entries.get(rel, {})
+            if scoped and environment not in (item.get('environments') or []):
+                continue
             try:
                 if not path.resolve().is_relative_to(app_dir.resolve()):
                     config_errors.append('文件超出应用目录：' + app_dir.name + '/' + rel)

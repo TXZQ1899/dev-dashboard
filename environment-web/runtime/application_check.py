@@ -824,8 +824,6 @@ def collect_config(terminal, process):
                             break
                         nacos_attempted.add(requested)
                         try:
-                            inferred_group = not declaration['group']
-                            declaration = nacos.resolve_group(declaration)
                             identity = tuple(declaration[k] for k in ('address', 'namespace', 'group', 'dataId'))
                             if identity not in nacos_seen and len(nacos_seen) < 20:
                                 nacos_seen.add(identity)
@@ -833,8 +831,6 @@ def collect_config(terminal, process):
                                 source = 'Nacos / '+declaration['namespace']+' / '+declaration['group']+' / '+declaration['dataId']
                                 endpoints.extend(parse_config(remote, source))
                                 warnings.append('Nacos 配置来自 '+path+' 的声明，未确认该 profile 生效')
-                                if inferred_group:
-                                    warnings.append('Nacos Group 在可查询范围内唯一匹配；未确认应用实际使用该 Group：'+declaration['dataId'])
                             elif identity not in nacos_seen:
                                 warnings.append('Nacos 配置超过 20 项，未继续读取')
                         except ValueError as error:

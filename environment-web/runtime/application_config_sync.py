@@ -11,18 +11,37 @@ import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
+from aliyun_openapi import CODEUP_HOST, CODEUP_VERSION, OpenApiError, RoaClient, _AUTH_CODES
 from application_config import nacos
 from application_config_mapper import mapper_path, mapper_content, mapper_directory
 from deployment_catalog import decode
+from export_devops import AuthenticationError, ExportError
 
 LIMIT = 2 * 1024 * 1024
+CODEUP_AUTH_CODES = {code.upper() for code in _AUTH_CODES} | {
+    'FORBIDDEN.USERNOTADMINOROWNER', 'FORBIDDEN.USERNOTINCURRENTORGANIZATION',
+}
 GROUPS = ('dev', 'test', 'uat', 'prod', 'other')
+ENVIRONMENT_GROUPS = {'TEST':'test', 'SIMULATION':'uat', 'PRODUCT':'prod'}
+CONVENTION_BRANCH = '非测试环境按约定使用 master'
 MAVEN_TYPES = {'app', 'war', 'war8', 'jar', 'springboot'}
 EXT = re.compile(r'\.(?:properties|ya?ml|xml|conf|ini|json|toml)$', re.I)
 SKIP_RESOURCE_DIRECTORIES = frozenset(('static', 'template', 'templates'))
+NACOS_ERROR_KINDS = {
+    'Nacos 连接超时': 'Nacos 连接超时',
+    'Nacos 连接或认证失败': 'Nacos 连接失败',
+    'Nacos 连接、认证或响应解析失败': 'Nacos 连接失败',
+    'Nacos Group 查询失败或结果不完整': 'Nacos Group 查询失败',
+    'Nacos 配置超过 256 KiB，未保存': 'Nacos 响应超过 256 KiB',
+    'Nacos 地址不是单个明确的服务器': 'Nacos 声明无效',
+    'Nacos 服务器地址无效': 'Nacos 声明无效',
+    'Nacos 服务器端口无效': 'Nacos 声明无效',
+    'Nacos 服务器端口未声明': 'Nacos 声明无效',
+    'Nacos 登录信息不完整': 'Nacos 声明无效',
+}
 
 
 def skip_resource_directory(path):
@@ -34,11 +53,12 @@ def log_error_kind(exc):
     message = str(exc)
     match = re.fullmatch(r'Codeup HTTP (\d{3})', message)
     if match: return 'Codeup HTTP ' + match[1]
-    match = re.fullmatch(r'Nacos 配置读取失败（HTTP (\d{3})）', message)
+    match = re.fullmatch(r'Nacos (?:配置读取|Group 查询|认证)失败（HTTP (\d{3})）', message)
     if match: return 'Nacos HTTP ' + match[1]
+    if message in NACOS_ERROR_KINDS: return NACOS_ERROR_KINDS[message]
     if message == 'Codeup 连接失败或超时': return 'Codeup 连接失败或超时'
     if message == 'Codeup 文件树响应无效': return 'Codeup 文件树响应无效'
-    if isinstance(exc, CodeupAuthenticationError): return 'Codeup 登录失效'
+    if isinstance(exc, CodeupAuthenticationError): return 'Codeup AccessKey 鉴权失败'
     return '请求失败'
 
 
@@ -70,7 +90,7 @@ class RepositoryCache:
 
 
 class CodeupAuthenticationError(ValueError):
-    """The session cannot authenticate; retry only after credentials change."""
+    """AccessKey or organization authorization failed for the job."""
 
 
 class CodeupPermissionDenied(ValueError):
@@ -84,6 +104,69 @@ def safe_relative(path):
     if p.is_absolute() or any(x in ('.', '..') for x in path.split('/')):
         raise ValueError('无效仓库路径')
     return str(p)
+
+
+def branch_name(value):
+    if not isinstance(value, str):
+        return ''
+    value = value.strip().removeprefix('refs/heads/')
+    if (not value or value.startswith('-') or value.endswith('.') or value == '@' or
+            '..' in value or '@{' in value or re.search(r'[\x00-\x20\x7f~^:?*\\\[]', value) or
+            any(not part or part.startswith('.') or part.endswith('.lock') for part in value.split('/'))):
+        return ''
+    return value
+
+
+def repository_url(value):
+    return (value or '').strip().rstrip('/').removesuffix('.git')
+
+
+def configuration_sources(app):
+    """Use captured deployment evidence and never read production's placeholder ref."""
+    app_url = repository_url(app.get('repository'))
+    envs = app.get('envs') or {}
+    deployed = {env:[r for r in envs.get(env, []) if r.get('deploy') or r.get('ip')]
+                for env in ENVIRONMENT_GROUPS}
+    declared = branch_name(app.get('branch'))
+    if not any(deployed.values()):
+        return {(app_url, declared or 'master'): {}}, []
+
+    def source(row):
+        return repository_url(row.get('repository')) or app_url
+
+    known = {}
+    if declared:
+        known.setdefault(app_url, set()).add(declared)
+    for rows in deployed.values():
+        for row in rows:
+            branch = branch_name(row.get('branch'))
+            if branch and row.get('branchSource') != CONVENTION_BRANCH:
+                known.setdefault(source(row), set()).add(branch)
+    production = app.get('productionVersion') or {}
+    code = (production.get('code') or '') if production.get('status') == 'found' else ''
+    version = re.fullmatch(r'\d{8}-\d{6}-'+re.escape(str(app['id']))+r'-(.+)-[A-Za-z0-9_.]+', code)
+
+    sources, warnings = {}, []
+    for env, rows in deployed.items():
+        if not rows:
+            continue
+        locations = {source(row) for row in rows}
+        explicit = {branch_name(row.get('branch')) if row.get('branchSource') != CONVENTION_BRANCH else ''
+                    for row in rows}
+        observed = explicit - {''}
+        if len(locations) != 1 or '' in locations or len(observed) > 1:
+            warnings.append(env+' 部署仓库或分支存在冲突，未同步该环境')
+            continue
+        url = next(iter(locations))
+        if len(observed) == 1 and '' not in explicit:
+            branch, basis = next(iter(observed)), '部署实例分支'
+        elif env == 'PRODUCT' and version and version[1] in known.get(url, set()) and observed <= {version[1]}:
+            branch, basis = version[1], '生产线上版本号与已声明分支一致'
+        else:
+            warnings.append(env+' 未能确认部署分支，未同步该环境')
+            continue
+        sources.setdefault((url, branch), {})[env] = basis
+    return sources, warnings
 
 
 def folder_name(name, app_id):
@@ -103,74 +186,115 @@ def catalog_app_ids(store):
     return sorted(ids, key=lambda x: int(x) if x.isdigit() else -1)
 
 
+def codeup_http(method, url, headers, body, timeout):
+    # JSON escaping can use six bytes for each byte in a text file.
+    limit = 6 * LIMIT + 8192 if urlsplit(url).path.endswith('/files/blobs') else LIMIT
+    opener = build_opener(ProxyHandler({}), nacos.NoRedirect())
+    try:
+        with opener.open(Request(url, headers=headers, data=body, method=method), timeout=timeout) as response:
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError('Codeup 响应超过大小上限')
+            return response.status, raw
+    except HTTPError as exc:
+        with exc:
+            if exc.code == 401:
+                raise AuthenticationError('Codeup HTTP 401') from None
+            return exc.code, exc.read(8192)
+
+
+class CodeupAccess:
+    def __init__(self, access_key_id, access_key_secret, organization_id):
+        self.organization_id = organization_id
+        self.client = RoaClient(access_key_id, access_key_secret, CODEUP_HOST, CODEUP_VERSION,
+                                timeout=15, send=codeup_http)
+
+    def call(self, action, path, params):
+        auth_error = 'Codeup AccessKey 鉴权失败，请检查设置中的 AccessKey 和云效企业权限'
+        try:
+            return self.client.call(action, path, {**params, 'organizationId': self.organization_id})
+        except AuthenticationError:
+            raise CodeupAuthenticationError(auth_error) from None
+        except OpenApiError as exc:
+            code = str(exc.code or '').upper()
+            if code in CODEUP_AUTH_CODES:
+                raise CodeupAuthenticationError(auth_error) from None
+            if code in ('SYSTEM_FORBIDDEN_ERROR', 'FORBIDDEN', 'ACCESS_DENIED'):
+                raise CodeupPermissionDenied('Codeup 当前 AccessKey 无权访问该仓库') from None
+            if exc.status == 404 or code in ('SYSTEM_NOT_FOUND_ERROR', 'NOT_FOUND', 'PROJECT_NOT_FOUND'):
+                raise ValueError('Codeup HTTP 404') from None
+            if exc.status >= 400:
+                raise ValueError('Codeup HTTP ' + str(exc.status)) from None
+            raise ValueError('Codeup 接口返回失败') from None
+        except (URLError, TimeoutError, OSError):
+            raise ValueError('Codeup 连接失败或超时') from None
+        except (ExportError, AttributeError):
+            raise ValueError('Codeup 接口响应无效') from None
+
+
+def codeup_repository_path(value):
+    url = urlsplit(value)
+    if (url.scheme != 'https' or url.hostname != 'codeup.aliyun.com' or url.port or
+            url.username or url.password or url.query or url.fragment):
+        raise ValueError('仅支持 Codeup HTTPS 仓库')
+    return safe_relative(unquote(url.path.strip('/')).removesuffix('.git'))
+
+
 class Codeup:
-    def __init__(self, repo, cookie, cache=None):
-        url = urlsplit(repo['url'])
-        path = url.path.strip('/')
-        if url.scheme != 'https' or url.hostname != 'codeup.aliyun.com' or url.port or url.username or url.password or url.query or url.fragment:
-            raise ValueError('仅支持 Codeup HTTPS 仓库')
-        if path.endswith('.git'): path = path[:-4]
-        safe_relative(path)
-        self.url = 'https://codeup.aliyun.com/' + quote(path, safe='/')
-        self.cookie = cookie
+    def __init__(self, repo, access, cache=None):
+        path = codeup_repository_path(repo['url'])
+        self.access = access
         self.cache = cache
-        self.warnings = []
-        self.opener = build_opener(ProxyHandler({}), nacos.NoRedirect())
+        self.branch = 'master'
         self.id = str(repo.get('codeupId') or '')
-        if not re.fullmatch(r'\d+', self.id):
+        if not re.fullmatch(r'[0-9]+', self.id):
             self.id = self.resolve_id(path)
 
     def resolve_id(self, path):
         """Resolve the exact declared path from Codeup; do not match by name."""
-        url = 'https://codeup.aliyun.com/portal/path_info?'+urlencode({'path':'/'+path})
-        try: data = json.loads(self.get(url))
-        except (json.JSONDecodeError, UnicodeError): raise ValueError('仓库身份查询响应无效') from None
-        if not isinstance(data, dict): raise ValueError('仓库身份查询响应无效')
-        code = str(data.get('errorCode') or '').upper()
-        if code in ('UNAUTHORIZED', 'NOT_LOGIN', 'LOGIN_REQUIRED', '401') or 'login' in str(data.get('errorAction') or '').lower():
-            raise CodeupAuthenticationError('Codeup 登录失效，请在 Settings 更新阿里云 Cookie 后重试')
-        if code in ('FORBIDDEN', 'ACCESS_DENIED', '403'):
-            raise CodeupPermissionDenied('Codeup 当前账号无权访问该仓库')
-        if code in ('NOT_FOUND', 'PROJECT_NOT_FOUND', '404'):
-            raise ValueError('Codeup 未找到该仓库，或当前账号无法查看')
-        result = data.get('result')
-        resource = result.get('pathResource') if isinstance(result, dict) else None
-        if (data.get('success') is not True or not isinstance(resource, dict) or
-                str(resource.get('type', '')).upper() != 'PROJECT' or result.get('assetsName') == 'error' or
-                not re.fullmatch(r'\d+', str(resource.get('id') or ''))):
-            raise ValueError('Codeup 仓库身份无法唯一确认')
-        return str(resource['id'])
-
-    def get(self, url, limit=LIMIT, cacheable=False):
-        if cacheable and self.cache is not None:
-            cached = self.cache.get(url)
-            if cached is not None: return cached
         try:
-            with self.opener.open(Request(url, headers={'Cookie':self.cookie, 'User-Agent':'Mozilla/5.0'}), timeout=15) as response:
-                if response.headers.get_content_type() == 'text/html': raise ValueError('Codeup 返回 HTML，可能登录失效')
-                data = response.read(limit + 1)
-                if len(data) > limit: raise ValueError('文件超过 2 MiB')
-                if cacheable and self.cache is not None: self.cache.put(url, data)
-                return data
-        except HTTPError as e:
-            location = urlsplit(e.headers.get('Location', ''))
-            code = e.code
-            e.close()
-            if code == 401 or (code in (301, 302, 303, 307, 308) and
-                    location.hostname == 'account-devops.aliyun.com' and
-                    location.path.rstrip('/') in ('/login', '/logout')):
-                raise CodeupAuthenticationError('Codeup 登录失效，请在 Settings 更新阿里云 Cookie 后重试') from None
-            raise ValueError('Codeup HTTP '+str(code)) from None
-        except (URLError, TimeoutError, OSError):
-            raise ValueError('Codeup 连接失败或超时') from None
+            data = self.access.call('GetRepository', '/repository/get', {'identity': path})
+        except ValueError as exc:
+            if str(exc) == 'Codeup HTTP 404':
+                raise ValueError('Codeup 未找到该仓库，或当前账号无法查看') from None
+            raise
+        repo = data.get('repository')
+        if data.get('success') is True and isinstance(repo, dict):
+            repo_id = str(repo.get('id') or '')
+            clone_url = repo.get('httpUrlToRepository') or repo.get('webUrl')
+            if isinstance(clone_url, str) and re.fullmatch(r'[0-9]+', repo_id):
+                if codeup_repository_path(clone_url) == path:
+                    return repo_id
+        raise ValueError('Codeup 仓库身份无法唯一确认')
+
+    def get(self, action, suffix, params, cache_key=None):
+        if cache_key is not None and self.cache is not None:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                return json.loads(cached)
+        data = self.access.call(action, f'/repository/{self.id}/files/{suffix}', params)
+        if data.get('success') is not True:
+            raise ValueError('Codeup 接口响应无效')
+        result = data.get('result')
+        if cache_key is not None and self.cache is not None:
+            self.cache.put(cache_key, json.dumps(result, ensure_ascii=False).encode())
+        return result
 
     def raw(self, path):
         path = safe_relative(path)
         trace = getattr(self, 'trace', lambda *args, **kwargs: None)
         trace('file_start', path=path)
         started = time.monotonic()
+        cache_key = (self.id, self.branch, 'file', path) if PurePosixPath(path).name == 'pom.xml' else None
         try:
-            data = self.get(self.url+'/raw/master/'+quote(path, safe='/'), cacheable=PurePosixPath(path).name == 'pom.xml')
+            result = self.get('GetFileBlobs', 'blobs', {'ref': self.branch, 'filePath': path}, cache_key)
+            if not isinstance(result, dict) or not isinstance(result.get('content'), str) or type(result.get('size')) is not int:
+                raise ValueError('Codeup 文件内容响应无效')
+            data = result['content'].encode('utf-8')
+            if result['size'] > LIMIT or len(data) > LIMIT:
+                raise ValueError('文件超过 2 MiB')
+            if len(data) != result['size']:
+                raise ValueError('Codeup 文件内容大小与元数据不符')
         except Exception as exc:
             trace('file_error', path=path, errorKind=log_error_kind(exc), elapsedMs=int((time.monotonic()-started)*1000))
             raise
@@ -178,31 +302,33 @@ class Codeup:
         return data
 
     def tree(self, path):
+        if path:
+            path = safe_relative(path)
+        trace = getattr(self, 'trace', lambda *args, **kwargs: None)
+        trace('tree_start', path=path or '.')
+        started = time.monotonic()
         rows, seen = [], set()
-        for page in range(1, 51):
-            url = 'https://codeup.aliyun.com/api/v4/projects/'+self.id+'/repository/tree?'+urlencode({'ref':'master','path':path,'per_page':100,'page':page})
-            trace = getattr(self, 'trace', lambda *args, **kwargs: None)
-            trace('tree_start', path=path or '.', page=page)
-            started = time.monotonic()
-            try:
-                try: batch = json.loads(self.get(url, cacheable=True))
-                except (json.JSONDecodeError, UnicodeDecodeError): raise ValueError('Codeup 文件树响应无效') from None
-                if not isinstance(batch, list): raise ValueError('Codeup 文件树响应无效')
-            except Exception as exc:
-                trace('tree_error', path=path or '.', page=page, errorKind=log_error_kind(exc), elapsedMs=int((time.monotonic()-started)*1000))
-                raise
-            trace('tree_done', path=path or '.', page=page, count=len(batch), elapsedMs=int((time.monotonic()-started)*1000))
-            if (page > 1 and batch and all(isinstance(row, dict) and row.get('type') in ('tree', 'blob') for row in batch)
-                    and len(batch) == len(seen) and {row.get('path') for row in batch} == seen):
-                self.warnings.append('Codeup 目录分页返回重复结果，已保留已读文件；列表完整性未确认：'+path)
-                return rows
+        try:
+            batch = self.get('ListRepositoryTree', 'tree', {'refName': self.branch, 'path': path or None,
+                                                           'type': 'DIRECT'}, (self.id, self.branch, 'tree', path))
+            if not isinstance(batch, list):
+                raise ValueError('Codeup 文件树响应无效')
+            if len(batch) > 5000:
+                raise ValueError('Codeup 文件树条目超过上限')
             for row in batch:
-                if not isinstance(row, dict) or row.get('type') not in ('tree','blob'): raise ValueError('Codeup 文件树条目无效')
+                if not isinstance(row, dict) or row.get('type') not in ('tree', 'blob', 'commit'):
+                    raise ValueError('Codeup 文件树条目无效')
                 item = safe_relative(row.get('path'))
-                if (path and not item.startswith(path.rstrip('/')+'/')) or item in seen: raise ValueError('Codeup 文件树路径异常或分页重复')
-                seen.add(item); rows.append(row)
-            if len(batch) < 100: return rows
-        raise ValueError('Codeup 文件树分页超过上限')
+                if str(PurePosixPath(item).parent) != (path or '.') or item in seen:
+                    raise ValueError('Codeup 文件树路径异常或重复')
+                seen.add(item)
+                if row['type'] != 'commit':
+                    rows.append({**row, 'path': item})
+        except Exception as exc:
+            trace('tree_error', path=path or '.', errorKind=log_error_kind(exc), elapsedMs=int((time.monotonic()-started)*1000))
+            raise
+        trace('tree_done', path=path or '.', count=len(rows), elapsedMs=int((time.monotonic()-started)*1000))
+        return rows
 
 
 def maven_modules(client, app_name):
@@ -217,14 +343,14 @@ def maven_modules(client, app_name):
         visited.add(path)
         try:
             content = client.raw(path)
-        except CodeupAuthenticationError:
+        except (CodeupAuthenticationError, CodeupPermissionDenied):
             raise
         except ValueError as e:
             # Some multi-project repositories have no aggregator at the root.
             # Enumerate POMs in repository directories without scanning source
             # trees, but never reinterpret permission or connectivity failures.
             if (path == 'pom.xml' and not root_fallback and
-                    str(e) in ('Codeup HTTP 404', 'Codeup 返回 HTML，可能登录失效')):
+                    str(e) == 'Codeup HTTP 404'):
                 root_fallback = True
                 directories, discovered, searched = [('', 0)], [], 0
                 while directories:
@@ -460,11 +586,16 @@ def shared_dataids(fields, profile):
     return resolved, issues
 
 
-def sync_one(app, repo, cookie, output, progress=lambda *args: None, cache=None):
+def sync_one(app, repo, access, output, progress=lambda *args: None, cache=None, *,
+             branch='master', environments=(), source_dir='', unreachable=None):
+    unreachable = set() if unreachable is None else unreachable
     progress('匹配 Maven 模块', 0, 0)
-    client = Codeup(repo, cookie, cache=cache) if cache is not None else Codeup(repo, cookie)
+    client = Codeup(repo, access, cache=cache) if cache is not None else Codeup(repo, access)
+    client.branch = branch
     client.trace = getattr(progress, 'trace', lambda *args, **kwargs: None)
-    result = {'appId':str(app['id']), 'name':app['name'], 'branch':'master', 'status':'partial', 'files':[], 'warnings':[], 'notes':[], 'missingCandidates':[]}
+    result = {'appId':str(app['id']), 'name':app['name'], 'branch':branch, 'status':'partial', 'files':[], 'warnings':[], 'notes':[], 'missingCandidates':[]}
+    allowed_groups = {ENVIRONMENT_GROUPS[env] for env in environments}
+    excluded_groups = set(ENVIRONMENT_GROUPS.values()) - allowed_groups if environments else set()
     matches = maven_modules(client, app['name'])
     deployable = [m for m in matches if m[1] in ('war', 'jar')]
     if deployable: matches = deployable
@@ -500,17 +631,19 @@ def sync_one(app, repo, cookie, output, progress=lambda *args: None, cache=None)
                     if not mapper_path(rel) and not skip_resource_directory(str(PurePosixPath(rel).parent)) and any(ant_match(rel, pat) for pat in includes) and not any(ant_match(rel, pat) for pat in excludes):
                         found.setdefault(row['path'], rel)
             if len(queue) + len(found) > 1000: raise ValueError('资源文件超过上限')
-    result['warnings'].extend(getattr(client, 'warnings', []))
     if not found: raise ValueError('匹配模块没有发现支持的 resources 配置文件')
     entries = []
     for index, (path, rel) in enumerate(sorted(found.items()), 1):
         progress('下载仓库配置', index-1, len(found))
+        group = group_for(rel)
+        if group in excluded_groups:
+            continue
         saved = False
         try:
             data = client.raw(path)
             if path.lower().endswith('.xml') and mapper_content(data):
                 continue
-            dest = group_for(rel)+'/resources/'+rel
+            dest = str(PurePosixPath(group, 'resources', source_dir, rel))
             put(output, dest, data)
             saved = True
             result['files'].append({'source':'repository','path':path,'file':dest})
@@ -520,11 +653,11 @@ def sync_one(app, repo, cookie, output, progress=lambda *args: None, cache=None)
                 result['warnings'].extend(path+'：'+issue for issue in issues)
                 if path.lower().endswith('.properties'): content = properties_as_yaml(content)
                 entries.append((path,resolve_local_placeholders(content),extensions))
-        except CodeupAuthenticationError:
+        except (CodeupAuthenticationError, CodeupPermissionDenied):
             raise
         except (ValueError, UnicodeError) as e:
             result['warnings'].append(('配置解析失败（原文件已保存）：' if saved else '资源文件失败：')+path+'；'+str(e))
-    seen, downloaded = set(), set()
+    seen = set()
     for entry_index, (path, content, extensions) in enumerate(entries, 1):
         progress('读取 Nacos 配置声明', entry_index-1, len(entries))
         profiles = discover_profiles(content)
@@ -533,6 +666,8 @@ def sync_one(app, repo, cookie, output, progress=lambda *args: None, cache=None)
         if named: profiles = sorted(set(profiles+[named[1]]))
         if not profiles: profiles = ['']
         for profile in profiles:
+            if profile in excluded_groups:
+                continue
             # Spring profile documents are resolved separately; top-level Nacos
             # documents are parsed only when their own profile matches.
             spring_configs, warnings = nacos.spring_declarations(content, {'command':'java -Dspring.profiles.active='+profile} if profile else {})
@@ -568,46 +703,104 @@ def sync_one(app, repo, cookie, output, progress=lambda *args: None, cache=None)
                 explicit.update(tuple(c[k] for k in ('address','namespace','group','dataId')) for c in declared)
                 result['warnings'].extend(path+'：'+x for x in issues)
             generated = {tuple(c[k] for k in ('address','namespace','group','dataId')) for c in spring_configs}
-            generated_missing, profile_ok = 0, 0
+            missing_404 = []
             for config in configs:
                 coordinate = tuple(config[k] for k in ('address','namespace','group','dataId'))
                 inferred = coordinate in generated and coordinate not in explicit
                 identity = coordinate+(profile,)
                 if identity in seen:
-                    if identity in downloaded: profile_ok += 1
                     continue
                 seen.add(identity)
                 if len(seen) > 100: result['warnings'].append('Nacos 候选超过上限'); break
                 started = time.monotonic()
+                target = {'path':path, 'profile':profile, 'server':config['address'],
+                          'namespace':config['namespace'], 'group':config['group'], 'dataId':config['dataId'],
+                          'module':result.get('module','')}
+                if config['address'] in unreachable:
+                    client.trace('nacos_error', **target, errorKind='Nacos 服务器不可达', elapsedMs=0)
+                    result['warnings'].append('Nacos '+profile+' / '+config['dataId']+
+                                              '：服务器 '+config['address']+' 此前连接超时，本次跳过')
+                    continue
                 try:
                     progress('下载 Nacos 配置', len(seen)-1, 0)
-                    client.trace('nacos_start')
-                    config = nacos.resolve_group(config) if not config['group'] else config
+                    client.trace('nacos_start', **target)
                     data = nacos.fetch(config)
-                    client.trace('nacos_done', elapsedMs=int((time.monotonic()-started)*1000))
+                    client.trace('nacos_done', **{**target, 'group':config['group']},
+                                 elapsedMs=int((time.monotonic()-started)*1000))
                     group = profile if profile in GROUPS[:4] else 'other'
                     key = hashlib.sha256('\0'.join(config[k] for k in ('address','namespace','group','dataId')).encode()).hexdigest()[:16]
                     basename = re.sub(r'[^\w.\-]', '_', config['dataId'])[:120] or 'config'
-                    dest = group+'/nacos/'+(profile or 'unidentified')+'/'+key+'-'+basename
+                    dest = str(PurePosixPath(group, 'nacos', source_dir, profile or 'unidentified', key+'-'+basename))
                     put(output, dest, data)
                     result['files'].append({'source':'nacos','declaration':path,'profile':profile,'namespace':config['namespace'],'group':config['group'],'dataId':config['dataId'],'file':dest})
-                    downloaded.add(identity)
-                    profile_ok += 1
                 except (ValueError, OSError) as e:
-                    client.trace('nacos_error', errorKind=log_error_kind(e), elapsedMs=int((time.monotonic()-started)*1000))
-                    if inferred and str(e) == 'Nacos 配置读取失败（HTTP 404）':
-                        generated_missing += 1
-                        result['missingCandidates'].append({'declaration':path,'profile':profile,'dataId':config['dataId'],'reason':'HTTP 404'})
+                    if str(e) == 'Nacos 连接超时':
+                        unreachable.add(config['address'])
+                    client.trace('nacos_error', **{**target, 'group':config.get('group','')},
+                                 errorKind=log_error_kind(e), elapsedMs=int((time.monotonic()-started)*1000))
+                    if str(e) == 'Nacos 配置读取失败（HTTP 404）':
+                        # HTTP 404 means the Data ID does not exist on that Nacos
+                        # server; absence is not a collection fault and must not
+                        # mark the result partial. Each miss stays in the trace
+                        # log; at most one note per profile lists the Data IDs.
+                        missing_404.append(config['dataId'])
+                        result['missingCandidates'].append({'declaration':path,'profile':profile,
+                                                            'dataId':config['dataId'],'reason':'HTTP 404',
+                                                            'declared':not inferred})
                     else:
                         result['warnings'].append('Nacos '+profile+' / '+config['dataId']+'：'+str(e))
-            if generated_missing and not profile_ok:
-                result['warnings'].append('Nacos '+profile+'：推导的 Data ID 未找到配置（HTTP 404），请核对声明和权限')
+            if missing_404:
+                shown = '、'.join(missing_404[:5])+(' 等' if len(missing_404) > 5 else '')
+                result['notes'].append('Nacos '+profile+'：'+shown+' 未找到配置（HTTP 404），该配置在此 Nacos 上不存在，已跳过')
     if not result['files']: raise ValueError('未能下载配置文件')
     result['status'] = 'partial' if result['warnings'] else 'ready'
     return result
 
 
-def run(data, store, version, apps, repos, cookie, update, activity=lambda *args: None, previous_results=None, app_ids=None, scope_ids=None, excluded_ids=None):
+def sync_application(app, repositories, access, output, progress, cache, unreachable=None):
+    unreachable = set() if unreachable is None else unreachable
+    progress('检查部署分支', 0, 0)
+    sources, warnings = configuration_sources(app)
+    if not sources:
+        raise ValueError('；'.join(warnings))
+    results, provenance = [], {}
+    for (url, branch), environments in sources.items():
+        if not url: raise ValueError('当前 DevOps 快照未提供应用仓库地址')
+        candidates = repositories.get(url, [])
+        if len(candidates) != 1: raise ValueError('当前快照中仓库匹配数量为 '+str(len(candidates)))
+        repo = candidates[0]
+        source_dir = hashlib.sha256((url+'\0'+branch).encode()).hexdigest()[:16] if len(sources) > 1 else ''
+        try:
+            result = sync_one(app, repo, access, output, progress, cache, branch=branch,
+                              environments=environments, source_dir=source_dir, unreachable=unreachable)
+        except (CodeupAuthenticationError, CodeupPermissionDenied):
+            raise
+        except ValueError as exc:
+            if not environments:
+                raise
+            raise ValueError(f'{"/".join(environments)} 分支 {branch}：{exc}') from None
+        for environment, basis in environments.items():
+            provenance[environment] = {'repository':url, 'branch':branch, 'basis':basis, 'module':result['module'],
+                                       'moduleMatchBasis':result['moduleMatchBasis']}
+        for entry in result.get('files', []):
+            if environments:
+                entry.update(branch=branch, environments=list(environments))
+        results.append(result)
+
+    combined = dict(results[0])
+    if provenance:
+        combined['environmentSources'] = provenance
+    if len(results) > 1:
+        for key in ('branch', 'module', 'packaging', 'moduleMatchBasis'):
+            combined.pop(key, None)
+    for key in ('files', 'warnings', 'notes', 'missingCandidates'):
+        combined[key] = [entry for result in results for entry in result.get(key, [])]
+    combined['warnings'] = warnings + combined['warnings']
+    combined['status'] = 'partial' if combined['warnings'] or any(r['status'] == 'partial' for r in results) else 'ready'
+    return combined
+
+
+def run(data, store, version, apps, repos, access, update, activity=lambda *args: None, previous_results=None, app_ids=None, scope_ids=None, excluded_ids=None):
     base = data/'application-config'; base.mkdir(mode=0o700, parents=True, exist_ok=True)
     catalog_ids = set(catalog_app_ids(store))
     ids = sorted(catalog_ids, key=lambda x: int(x) if x.isdigit() else -1)
@@ -621,10 +814,13 @@ def run(data, store, version, apps, repos, cookie, update, activity=lambda *args
     by_id = {str(a.get('id')):a for a in apps}
     by_url = {}
     for repo in repos:
-        url = repo.get('url','').removesuffix('.git').rstrip('/')
+        url = repository_url(repo.get('url'))
         by_url.setdefault(url, []).append(repo)
     counts = {'total':len(ids),'completed':0,'ready':0,'partial':0,'failed':0,'skipped':0}
     cache = RepositoryCache()
+    # Nacos addresses that timed out earlier in this job; later candidates skip
+    # them instead of waiting out another 5s timeout per Data ID.
+    unreachable = set()
     previous_results = previous_results or []
     excluded = set(excluded_ids or [])
     completed_ids = set()
@@ -669,15 +865,9 @@ def run(data, store, version, apps, repos, cookie, update, activity=lambda *args
             if backup.exists() and not target.exists(): os.replace(backup, target)
             (base/name).mkdir(mode=0o700, exist_ok=True)
             for group in GROUPS: (base/name/group).mkdir(mode=0o700,exist_ok=True)
-            url = app.get('repository','').removesuffix('.git').rstrip('/')
-            if not url: raise ValueError('当前 DevOps 快照未提供应用仓库地址')
-            candidates = by_url.get(url,[])
-            if len(candidates) != 1: raise ValueError('当前快照中仓库匹配数量为 '+str(len(candidates)))
-            if candidates[0].get('access') == '暂无权限访问' and candidates[0].get('inCodeup') is False:
-                raise CodeupPermissionDenied('当前仓库快照记录为无权限，按要求跳过')
             stage = Path(tempfile.mkdtemp(prefix='.sync-', dir=base))
             for group in GROUPS: (stage/group).mkdir(mode=0o700)
-            result = sync_one(app, candidates[0], cookie, stage, progress, cache)
+            result = sync_application(app, by_url, access, stage, progress, cache, unreachable=unreachable)
             result['snapshotVersion'] = version
             put(stage, 'other/manifest.json', json.dumps(result,ensure_ascii=False,indent=2).encode())
             # Replace only after a bounded per-app snapshot has completed. A backup

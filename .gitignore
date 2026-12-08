@@ -4,5 +4,6 @@ __pycache__/
 /reports/
 /config/
 scripts/
+!/.trae/skills/salt-minion-ecs/scripts/
 outputs/
 .DS_Store

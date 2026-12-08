@@ -155,6 +155,7 @@ export default function SettingsPage() {
       clearInterval(timer);
     };
   }, []);
+  const configSyncActive = ['queued', 'running'].includes(configJob.status);
   useEffect(() => {
     let stopped = false;
     async function refreshConfig() {
@@ -167,9 +168,10 @@ export default function SettingsPage() {
       } catch { /* Existing job state remains visible while the service reconnects. */ }
     }
     void refreshConfig();
-    const timer = setInterval(refreshConfig, 4000);
+    // 任务进行中 4s 轮询；已结束后降到 30s，仅用于发现其他标签页启动的新任务，避免反复拉取全量明细。
+    const timer = setInterval(refreshConfig, configSyncActive ? 4000 : 30_000);
     return () => { stopped = true; clearInterval(timer); };
-  }, []);
+  }, [configSyncActive]);
   useEffect(() => {
     let stopped = false;
     async function load() {
@@ -550,7 +552,7 @@ export default function SettingsPage() {
             )}
             <section className="panel settings-panel" id="application-config-settings">
               <h2>应用配置文件</h2>
-              <p>手动同步当前部署单元中 Maven 构建的 WAR/JAR 应用配置，其他类型跳过。结果保存到数据卷 application-config；此任务不参与每日采集。</p>
+              <p>手动同步当前部署单元中 Maven 构建的 WAR/JAR 应用配置。Codeup 使用阿里云租户管理中配置的 AccessKey 和云效企业 ID。</p>
               <Button disabled={configBusy || ['queued', 'running'].includes(configJob.status)} onClick={() => void syncApplicationConfigs()}>
                 {['queued', 'running'].includes(configJob.status) ? '同步中…' : '一键同步所有应用配置'}
               </Button>
@@ -573,7 +575,7 @@ export default function SettingsPage() {
               {['queued', 'running'].includes(configJob.status) && <ApplicationConfigLog />}
               <ApplicationConfigResults results={configJob.results || []} exclusions={configExclusions} busy={exclusionBusy} onUpdate={(ids, excluded) => void updateConfigExclusions(ids, excluded)} />
               <p className="settings-hint">一键同步失败会重试部分完成、失败、跳过及未处理的应用，保留已完成结果；标记为不用同步的应用不再重试。标记变更从下一次批量任务起生效。</p>
-              <p className="settings-hint">读取 master 分支；无法唯一匹配模块、无法访问仓库或无法解析 Nacos 时保留原因。配置原文可能包含敏感信息。</p>
+              <p className="settings-hint">无法唯一匹配模块、无法访问仓库或无法解析 Nacos 时保留原因。配置原文可能包含敏感信息。</p>
             </section>
             <NginxExportSettings sourceVersion={state.current.id} />
             <section className="panel settings-panel" id="topology-settings">

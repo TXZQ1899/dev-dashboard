@@ -1,5 +1,6 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
 import { formatBeijingTime } from '@/lib/datetime';
 
 type Item = {name: string; status: string; reason?: string; details?: string[][]};
@@ -9,6 +10,7 @@ type State = {job: Job; reportReady?: boolean};
 type HistoryJob = {id: string; startedAt?: string; finishedAt?: string; status: string; sourceVersion?: string; selectedItems?: string[]; reportReady: boolean};
 type History = {jobs: HistoryJob[]; nextCursor: string | null};
 const items = ['Nginx', '配置引用', 'Kong网关', 'API 流量', 'DNS', '进程与 JVM', '日志采集与分析', '应用配置与关联组件', 'Dubbo', 'TCP 检查'];
+const defaultItems = ['Nginx', '配置引用', 'Kong网关', 'DNS', 'Dubbo'];
 const status: Record<string, string> = {skipped:'未选择', pending:'待巡检', running:'巡检中', complete:'已完成', partial:'部分完成', failed:'失败', unresolved:'待确认', unknown:'未确认', cancelled:'已取消'};
 const envLabels: Record<string, string> = {PRODUCT:'生产环境', TEST:'测试环境', SIMULATION:'仿真环境'};
 
@@ -20,7 +22,7 @@ export function EnvironmentInspection({ unitId, environment }: {unitId: string; 
   const [historyLoading, setHistoryLoading] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [preview, setPreview] = useState<{unitName?: string; nodes: Node[]} | null>(null);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useState<string[]>(defaultItems);
   const [nodeIds, setNodeIds] = useState<string[]>([]);
   const [duration, setDuration] = useState(300);
   const [apiTrafficDays, setApiTrafficDays] = useState(1);
@@ -29,6 +31,7 @@ export function EnvironmentInspection({ unitId, environment }: {unitId: string; 
   const [followLog, setFollowLog] = useState(true);
   const logRef = useRef<HTMLDivElement>(null);
   const key = `environment-check:${unitId}:${environment}`;
+  const tcpSelected = selected.includes('TCP 检查');
   async function loadHistory(before?: string) {
     setHistoryLoading(true); setHistoryError('');
     try {
@@ -57,7 +60,7 @@ export function EnvironmentInspection({ unitId, environment }: {unitId: string; 
       const response = await fetch(`/api/catalog/environment-check?preview=1&unitId=${encodeURIComponent(unitId)}&environment=${encodeURIComponent(environment)}`, {cache:'no-store', signal:AbortSignal.timeout(30000)});
       const body = await response.json() as {unitName?: string; nodes: Node[]; error?: string};
       if (!response.ok) throw new Error(body.error || '无法读取巡检项目');
-      setPreview(body); setNodeIds(body.nodes.map(node => node.instanceId)); setState(null);
+      setPreview(body); setSelected(defaultItems); setNodeIds(body.nodes.map(node => node.instanceId)); setState(null);
     } catch (e) { setError(e instanceof Error ? e.message : '无法读取巡检项目'); }
   }
   useEffect(() => {
@@ -87,7 +90,7 @@ export function EnvironmentInspection({ unitId, environment }: {unitId: string; 
   async function start() {
     setStarting(true); setError('');
     try {
-      const response = await fetch('/api/catalog/environment-check', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({unitId, environment, items:selected, tcpDuration:duration, tcpNodeIds:nodeIds, apiTrafficDays}), signal:AbortSignal.timeout(30000)});
+      const response = await fetch('/api/catalog/environment-check', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({unitId, environment, items:selected, tcpDuration:duration, tcpNodeIds:tcpSelected ? nodeIds : [], apiTrafficDays}), signal:AbortSignal.timeout(30000)});
       const body = await response.json() as State & {error?: string};
       if (!response.ok) throw new Error(body.error || '无法启动巡检');
       sessionStorage.setItem(key, body.job.id); setActiveId(body.job.status === 'running' ? body.job.id : null); setState(body); void loadHistory();
@@ -117,6 +120,7 @@ export function EnvironmentInspection({ unitId, environment }: {unitId: string; 
     return () => {live = false; clearTimeout(timer);};
   }, [jobId, jobStatus]);
   const job = state?.job;
+  const jobHasTcp = job?.items.some(item => item.name === 'TCP 检查' && item.status !== 'skipped');
   const logs = job?.events || [];
   useEffect(() => {
     if (followLog && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
@@ -132,19 +136,19 @@ export function EnvironmentInspection({ unitId, environment }: {unitId: string; 
         <label>分析最近 <select value={apiTrafficDays} onChange={event => setApiTrafficDays(Number(event.target.value))}>{[[1,'1 天'],[2,'2 天'],[3,'3 天'],[7,'1 星期'],[14,'2 星期'],[21,'3 星期'],[30,'1 个月（30 天）']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <p className="check-note">按北京时间自然日统计，包含今天；未完成分片的归档不会纳入。</p>
       </fieldset>}
-      {selected.includes('TCP 检查') && <fieldset><legend>TCP 巡检设置</legend>
+      {tcpSelected && <fieldset><legend>TCP 巡检设置</legend>
         <label>巡检时长 <select value={duration} onChange={event => setDuration(Number(event.target.value))}>{[30,60,120,300].map(value => <option key={value} value={value}>{value} 秒</option>)}</select></label>
         <p>选择巡检节点：</p>{preview.nodes.map(node => <p key={node.instanceId}><label><input type="checkbox" checked={nodeIds.includes(node.instanceId)} onChange={event => setNodeIds(event.target.checked ? [...nodeIds, node.instanceId] : nodeIds.filter(id => id !== node.instanceId))} /> {node.ip || '未提供 IP'} · PID {node.pid ?? '待确认'}{node.reason ? ` · ${node.reason}` : ''}</label></p>)}
       </fieldset>}
       <p className="check-note">API 流量需要查询 Kong；Dubbo 需要分析应用配置。无法确认进程的节点会保留为待确认。</p>
-      <button type="button" className="catalog-config-button" disabled={starting || !!activeId || !selected.length || (selected.includes('TCP 检查') && !nodeIds.length)} onClick={start}>{starting ? '正在启动…' : '开始巡检'}</button>{activeId && <p className="check-note">当前环境已有巡检运行中，请等待结束。</p>}
+      <Button type="button" disabled={starting || !!activeId || !selected.length || (tcpSelected && !nodeIds.length)} onClick={start}>{starting ? '正在启动…' : '开始巡检'}</Button>{activeId && <p className="check-note">当前环境已有巡检运行中，请等待结束。</p>}
     </> : !error && <p>正在读取巡检项目…</p> : <>
-      <p className="check-note">状态：{status[job.status] || job.status} · 来源版本：{job.sourceVersion}{job.tcpDuration && job.items.some(item => item.name === 'TCP 检查' && item.status !== 'skipped') ? ` · TCP 每节点 ${job.tcpDuration} 秒` : ''}{job.apiTrafficDays && job.items.some(item => item.name === 'API 流量' && item.status !== 'skipped') ? ` · API 流量近 ${job.apiTrafficDays} 天` : ''}。无法确认进程的实例保留为待确认。</p>
+      <p className="check-note">状态：{status[job.status] || job.status} · 来源版本：{job.sourceVersion}{jobHasTcp && job.tcpDuration ? ` · TCP 每节点 ${job.tcpDuration} 秒` : ''}{job.apiTrafficDays && job.items.some(item => item.name === 'API 流量' && item.status !== 'skipped') ? ` · API 流量近 ${job.apiTrafficDays} 天` : ''}{jobHasTcp && '。无法确认进程的实例保留为待确认。'}</p>
       <div className="overflow-auto"><table className="w-full text-sm text-left"><thead><tr><th>巡检内容</th><th>状态</th><th>说明</th></tr></thead><tbody>
-        {job.items.map(item => <tr key={item.name} className="border-t"><td>{item.name}</td><td>{status[item.status] || item.status}</td><td>{item.reason || (item.name === 'TCP 检查' && item.status === 'pending' && job.status === 'running' ? '等待前面的巡检项目完成，尚未开始采样' : '') || item.details?.map(row => (item.name === 'Nginx' || item.name === 'Kong网关') && row[0] === item.name ? (row[2] || row[1]) : `${row[0]}：${row[2] || row[1]}`).join('；') || '—'}</td></tr>)}
+        {job.items.map(item => <tr key={item.name} className="border-t"><td>{item.name}</td><td>{status[item.status] || item.status}</td><td>{item.reason || (item.name === 'TCP 检查' && item.status === 'pending' && job.status === 'running' ? '等待前面的巡检项目完成，尚未开始采样' : '') || item.details?.map(row => ['Nginx', 'Kong网关', 'Dubbo'].includes(item.name) && row[0] === item.name ? (row[2] || row[1]) : `${row[0]}：${row[2] || row[1]}`).join('；') || '—'}</td></tr>)}
       </tbody></table></div>
-      <details open><summary>本环境实例（{job.nodes.length}）</summary>{job.nodes.map(node => <p key={node.instanceId}>{node.ip || '未提供 IP'} · PID {node.pid ?? '待确认'} · {node.status === 'pending' && job.status === 'running' ? '等待 TCP 检查' : status[node.status] || node.status}{node.reason ? ` · ${node.reason}` : ''}</p>)}</details>
-      {job.status !== 'running' && !activeId && <button type="button" onClick={() => void newInspection()}>开始新的巡检</button>}
+      {jobHasTcp && <details open><summary>本环境实例（{job.nodes.length}）</summary>{job.nodes.map(node => <p key={node.instanceId}>{node.ip || '未提供 IP'} · PID {node.pid ?? '待确认'} · {node.status === 'skipped' ? '未选择 TCP 巡检' : node.status === 'pending' && job.status === 'running' ? '等待 TCP 检查' : status[node.status] || node.status}{node.status !== 'skipped' && node.reason ? ` · ${node.reason}` : ''}</p>)}</details>}
+      {job.status !== 'running' && !activeId && <Button type="button" onClick={() => void newInspection()}>开始新的巡检</Button>}
       {activeId && activeId !== job.id && <button type="button" onClick={() => void openJob(activeId)}>查看正在进行的巡检</button>}
       <h3>巡检日志</h3>
       <p className="check-note">{job.status === 'running' ? '自动更新 · ' : ''}最近事件：{logs.length ? formatBeijingTime(logs[logs.length - 1].at, '—') : '暂无'} · 显示最近 {logs.length} 条</p>

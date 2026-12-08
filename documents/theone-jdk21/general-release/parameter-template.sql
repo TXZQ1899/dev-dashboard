@@ -9,7 +9,9 @@ START TRANSACTION;
 
 CREATE TEMPORARY TABLE jdk21_parameter_template_missing AS
 SELECT dst.id AS resource_type_id, canonical.prop_name,
-       CASE WHEN canonical.prop_name IN ('Xss', 'AddOpens') OR canonical.prop_name LIKE 'spring.cloud.nacos.%'
+       CASE WHEN canonical.prop_name IN ('other-app-params','other-jvm-params')
+            THEN CONCAT(canonical.description, '此字段由生产发布读取，当前环境沿用目标机运行配置。')
+            WHEN canonical.prop_name IN ('Xss', 'AddOpens') OR canonical.prop_name LIKE 'spring.cloud.nacos.%'
             THEN '模板字段。此环境的内置部署从目标机运行配置读取对应设置。'
             ELSE canonical.description END AS description
 FROM to_resource_type src
@@ -19,6 +21,7 @@ JOIN to_resource_type dst ON dst.is_valid='Y'
 LEFT JOIN to_resource_prop existing ON existing.resource_type_id=dst.id AND existing.is_valid='Y'
     AND BINARY existing.prop_name=BINARY canonical.prop_name
 WHERE @template_lock=1 AND src.resource_type_code='jdk21-managed-jar-product' AND src.is_valid='Y'
+  AND canonical.prop_name<>'nacos.config.server.info'
   AND existing.id IS NULL;
 
 INSERT INTO to_resource_prop
