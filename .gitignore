@@ -3,7 +3,8 @@ exports/
 __pycache__/
 /reports/
 /config/
-scripts/
-!/.trae/skills/salt-minion-ecs/scripts/
-outputs/
+/scripts/
+/outputs/
+/tasks/
+/_Tmp/
 .DS_Store

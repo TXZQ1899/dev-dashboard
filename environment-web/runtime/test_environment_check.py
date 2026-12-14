@@ -26,7 +26,7 @@ class EnvironmentCheckTests(unittest.TestCase):
         with patch.object(s.threading.Thread, 'start'): return self.service.start_environment_check(self.payload)['job']
 
     def test_scope_progress_and_report_persistence(self):
-        job = self.start(); self.assertEqual([i['status'] for i in job['nodes']], ['pending', 'unresolved']); self.assertEqual(len(job['items']), 11)
+        job = self.start(); self.assertEqual([i['status'] for i in job['nodes']], ['pending', 'unresolved']); self.assertEqual(len(job['items']), 12)
         self.assertEqual(self.start()['id'], job['id'])
         targets = s.read(self.data/'checks'/job['id']/'inspection-targets.json')
         self.assertEqual(targets[0]['pid'], 123); self.assertIsNone(targets[1]['pid'])
@@ -284,6 +284,71 @@ class EnvironmentCheckTests(unittest.TestCase):
         self.assertIn({'event':'log','message':'Dubbo 检查状态：非Dubbo 服务'}, events)
         self.assertNotIn('开始 Dubbo 注册关系检查', result.stdout)
         self.assertEqual(s.read(output/'inspection-status.json')['status'][0], ['Dubbo','COMPLETE','非Dubbo 服务'])
+
+    def test_xxl_declarations_are_classified_and_summarized(self):
+        runtime = Path(__file__).parent
+        sys.path.insert(0, str(runtime/'environment_inspection'))
+        self.addCleanup(sys.path.remove, str(runtime/'environment_inspection'))
+        from config_bridge import scan
+        from run import xxl_summary, NON_XXL
+        root = self.data/'application-config'/'demo-1'
+        s.write(root/'other'/'manifest.json', {'appId':'1','files':[]})
+        config = root/'prod'/'application.properties'
+        config.parent.mkdir()
+        admin = 'http://admin.example:8080/xxl-job-admin'
+        full = '调度中心 '+admin+'；执行器 AppName demo-executor；执行器端口 9999'
+        cases = (
+            ('xxl.job.admin.addresses='+admin+'\nxxl.job.executor.appname=demo-executor\nxxl.job.executor.port=9999', full),
+            ('xxl:\n  job:\n    admin:\n      addresses: '+admin+'\n    executor:\n      appname: demo-executor\n      port: 9999\n', full),
+            ('xxl.job.admin.addresses=${XXL_ADMIN}\nxxl.job.executor.appname=demo-executor', '调度中心 地址未解析；执行器 AppName demo-executor'),
+            ('spring.datasource.url=jdbc:mysql://db.example:3306/demo', NON_XXL),
+        )
+        for content, expected in cases:
+            with self.subTest(content=content.splitlines()[0]):
+                config.write_text(content)
+                self.assertEqual(xxl_summary(scan(self.data, '1', 'PRODUCT', set())), expected)
+        config.write_text('<bean class="com.xxl.job.core.executor.impl.XxlJobSpringExecutor">\n'
+                          '  <property name="adminAddresses" value="'+admin+'"/>\n'
+                          '  <property name="appname" value="demo-executor"/>\n'
+                          '  <property name="port" value="9999"/>\n'
+                          '</bean>\n')
+        scanned = scan(self.data, '1', 'PRODUCT', set())
+        self.assertEqual(xxl_summary(scanned), full)
+        self.assertTrue(all(e['role'] in ('ADMIN', 'EXECUTOR') and e['file'] and e['line'] for e in scanned['xxlJobEvidence']))
+        config.write_text('xxl.job.admin.addresses='+admin+'\n')
+        scanned = scan(self.data, '1', 'PRODUCT', set())
+        self.assertTrue(any(c.get('kind') == 'XXL-Job 调度中心' for c in scanned['components']))
+
+    def test_xxl_job_stage_reports_declarations_and_non_xxl(self):
+        runtime = Path(__file__).parent
+        folder = self.data/'versions'/self.source
+        s.write(folder/'snapshot.json', {'apps':[{'id':'1','name':'demo','envs':{'PRODUCT':[{'ip':'192.0.2.1','port':'8080'}]}}]})
+        config = self.data/'application-config'/'demo-1'
+        s.write(config/'other'/'manifest.json', {'appId':'1','files':[]})
+        (config/'prod').mkdir()
+        targets, output = self.data/'targets.json', self.data/'report'
+        s.write(targets, [])
+        admin = 'http://admin.example:8080/xxl-job-admin'
+        for content, expected in (
+            ('xxl.job.admin.addresses='+admin+'\nxxl.job.executor.appname=demo-executor',
+             ['XXL-Job 任务定义', 'COMPLETE', '调度中心 '+admin+'；执行器 AppName demo-executor；生效状态未核实']),
+            ('spring.datasource.url=jdbc:mysql://db.example:3306/demo', ['XXL-Job 任务定义', 'COMPLETE', '非XXL-Job 应用']),
+        ):
+            with self.subTest(note=expected[2]):
+                (config/'prod'/'application.properties').write_text(content)
+                result = subprocess.run(
+                    [sys.executable, str(runtime/'environment_inspection'/'run.py'), '--app-id','1', '--environment','PRODUCT',
+                     '--version',self.source,'--targets',str(targets),'--output',str(output),'--items','["XXL-Job 任务定义"]'],
+                    env=dict(os.environ, ENVSCOPE_DATA=str(self.data), PYTHONPATH=str(runtime)), capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                stages = [e.get('name') for e in events if e.get('event') == 'stage']
+                self.assertEqual(stages, ['XXL-Job 任务定义', '生成 Excel 报告'])
+                self.assertIn({'event':'stage_end','name':'XXL-Job 任务定义','rows':[expected]}, events)
+                self.assertEqual(s.read(output/'inspection-status.json')['status'][0], expected)
+                with zipfile.ZipFile(output/'巡检结果.xlsx') as book:
+                    workbook_xml = book.read('xl/workbook.xml').decode()
+                self.assertEqual('XXL-Job任务定义' in workbook_xml, expected[2] != '非XXL-Job 应用')
 
     def test_tcp_runs_each_of_four_nodes_for_300_seconds(self):
         runtime = Path(__file__).parent
@@ -595,10 +660,39 @@ class EnvironmentCheckTests(unittest.TestCase):
         self.addCleanup(sys.path.remove, str(runtime/'environment_inspection'))
         import snapshot_scan
         route = {'instance':'/proc/123/exe','file':'/etc/nginx.conf','uri':'/x', 'backends':[{'host':'192.0.2.1','port':'8080'}]}
-        snapshot = {'assets':[{'id':'a','ip':'192.0.2.10','inspection':{'nginxStatus':'partial','configurationCount':2,'nginxRoutes':[route]}}]}
-        rows, warnings, files, servers, instances = snapshot_scan.scan_collected_nginx(snapshot, {('192.0.2.1','8080')})
-        self.assertEqual((len(rows),files,servers,instances),(1,2,1,1))
+        transit = {'instance':'/proc/9/exe','file':'/etc/nginx/public.conf','uri':'^~ /x/', 'backends':[{'host':'inner.example.com','port':'80','resolution':'hostname'}]}
+        snapshot = {'assets':[{'id':'a','ip':'192.0.2.10','inspection':{'nginxStatus':'partial','configurationCount':2,'nginxRoutes':[route]}},
+                              {'id':'b','ip':'192.0.2.20','inspection':{'nginxStatus':'complete','configurationCount':1,'nginxRoutes':[transit]}}]}
+        rows, warnings, files, servers, instances, locations = snapshot_scan.scan_collected_nginx(snapshot, {('192.0.2.1','8080')})
+        self.assertEqual((len(rows),files,servers,instances),(1,3,2,2))
         self.assertTrue(warnings)
+        self.assertEqual({(r['serverIp'],r['file'],r['uri']) for r in locations},
+                         {('192.0.2.10','/etc/nginx.conf','/x'), ('192.0.2.20','/etc/nginx/public.conf','^~ /x/')})
+
+    def test_nginx_matches_drop_export_rows_covered_by_snapshot_locations(self):
+        runtime = Path(__file__).parent
+        sys.path.insert(0, str(runtime/'environment_inspection'))
+        self.addCleanup(sys.path.remove, str(runtime/'environment_inspection'))
+        import run as inspection_run
+        direct = {'serverIp':'10.0.0.1','instance':'/proc/1/exe','file':'/etc/nginx/conf.d/a.conf','uri':'^~ /app/',
+                  'domains':['a.example.com'],'target':'http://app_servers','backends':[{'host':'192.0.2.1','port':'8080'}],
+                  'matchedEndpoints':[['192.0.2.1','8080']],'source':'JumpServer 快照','evidence':'快照解析路由'}
+        snap = {'nginx':[direct],
+                'nginxLocations':[{'serverIp':'10.0.0.1','instance':'/proc/1/exe','file':'/etc/nginx/conf.d/a.conf','uri':'^~ /app/'},
+                                  {'serverIp':'10.0.0.2','instance':'','file':'/etc/nginx/conf.d/b.conf','uri':'^~ /app/'}],
+                'apiMonitor':{'available':True,'fallback':True,'sourceVersion':'old','generatedAt':'now','rows':[
+                    {'Nginx服务器IP':'10.0.0.1','Nginx实例':'/proc/1/exe','配置文件':'/etc/nginx/conf.d/a.conf','URI':'^~ /app/','域名':'a.example.com','服务IP+端口':'192.0.2.1:8080'},
+                    {'Nginx服务器IP':'10.0.0.1','Nginx实例':'/proc/1/exe','配置文件':'/etc/nginx/conf.d/a.conf','URI':'^~ /app/','域名':'b.example.com','服务IP+端口':'192.0.2.2:8080'},
+                    {'Nginx服务器IP':'10.0.0.2','Nginx实例':'','配置文件':'/etc/nginx/conf.d/b.conf','URI':'^~ /app/','域名':'c.example.com','服务IP+端口':'192.0.2.1:8080'},
+                    {'Nginx服务器IP':'10.0.0.3','Nginx实例':'','配置文件':'/etc/nginx/conf.d/c.conf','URI':'^~ /app/','域名':'d.example.com','服务IP+端口':'192.0.2.1:8080'}]}}
+        rows, hidden = inspection_run.nginx_matches(snap)
+        # Rows on servers already parsed by the snapshot are dropped (duplicate + domain transit);
+        # only the snapshot-uncovered server keeps its export row.
+        self.assertEqual(hidden, 3)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r['evidence'] for r in rows], ['快照解析路由', '旧版导出匹配当前端点'])
+        self.assertEqual(rows[1]['serverIp'], '10.0.0.3')
+        self.assertEqual(rows[1]['matchedEndpoints'], ['192.0.2.1:8080'])
 
     def test_api_evidence_uses_same_version_and_exact_endpoint(self):
         runtime = Path(__file__).parent

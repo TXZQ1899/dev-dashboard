@@ -1,7 +1,7 @@
 export type InferredPort = { port: number; address: string; protocol: 'tcp'; confidence: 'INFERRED'; basis: string };
 export type DockerProcessListeners = { containerId: string; networkNamespace: string; startTicks: string; listenerStatus: 'observed'; listeners: {address: string; port: number; protocol: 'tcp'; confidence: 'EXACT'}[]; publishedPorts: {containerPort: number; hostIp: string; hostPort: number}[] };
 export type Process = { pid: number; ppid: number; user: string; name: string; kind: string; startedAt: string; elapsedSeconds: number; command: string; cpuPercent?: number; memPercent?: number; rssKB?: number; vszKB?: number; ports?: number[]; dockerListeners?: DockerProcessListeners; inferredPorts?: InferredPort[]; system?: boolean };
-export type Route = { domains: string[]; listen: string[]; uri: string; directive: string; target: string; upstream: string; file?: string; instance?: string; backends: {host: string; port: string | null; resolution: string}[] };
+export type Route = { domains: string[]; listen: string[]; uri: string; directive: string; target: string; upstream: string; context?: string; file?: string; instance?: string; backends: {host: string; port: string | null; resolution: string}[] };
 export type AppPort = { app: string; kind: string; port: number; addresses: string[]; pids: number[]; candidatePids?: number[]; ownershipConfidence?: 'INFERRED' | 'AMBIGUOUS' | 'UNKNOWN'; basis?: string };
 export type Webapp = { name: string; mtime: string | null };
 export type Webapps = { status: string; apps: Webapp[] };

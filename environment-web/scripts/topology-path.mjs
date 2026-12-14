@@ -384,7 +384,7 @@ function renderRequestTrace(trace) {
     const clbStep = clbSteps.find(s => s.rule === 'clb:endpoint-ip');
     const listenerStep = clbSteps.find(s => s.rule === 'clb:listener');
     const groupStep = clbSteps.find(s => s.rule === 'clb:default-group' || s.rule === 'clb:rule');
-    const backendStep = clbSteps.find(s => s.rule === 'clb:backend');
+    const backendStep = clbSteps.find(s => s.rule === 'clb:backend' || s.rule === 'clb:backend-synthesized');
     if (clbStep) {
       const clb = out0(clbStep);
       lines.push(`  CLB ${clb?.label ?? clb?.id ?? '?'}`);
@@ -399,9 +399,14 @@ function renderRequestTrace(trace) {
       lines.push(`  → ${grp?.identity?.serverGroupId ?? grp?.label ?? '?'}${isDefault ? ' (默认服务器组)' : ''}`);
     }
     if (backendStep) {
-      const be = out0(backendStep);
-      const port = be?.identity?.port;
-      lines.push(`  → ${be?.identity?.ip ?? '?'}${port && port !== 'unknown' ? `:${port}` : ''}`);
+      // The step records every load-balanced backend candidate, not just the
+      // branch the primary path followed.
+      const backends = backendStep.outputNodeIds.map(id => nodeMap.get(id)).filter(Boolean);
+      const renderBackend = be => {
+        const port = be?.identity?.port;
+        return `${be?.identity?.ip ?? '?'}${port && port !== 'unknown' ? `:${port}` : ''}`;
+      };
+      lines.push(`  → ${backends.map(renderBackend).join(', ')}`);
     }
     const urlWarning = groupStep?.warnings?.find(w => w.includes('No rule on listener') || w.includes('falling back'));
     if (urlWarning) lines.push(`  ⚠ ${urlWarning}`);

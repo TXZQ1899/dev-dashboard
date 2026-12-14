@@ -11,7 +11,7 @@ import { buildGraphIndex, type GraphIndex } from '../path-explorer.ts';
 import type { Confidence, TopologyEdge, TopologyEnvironment, TopologyGraph, TopologyNode } from '../types.ts';
 import type { RequestTrace, ResolvedPath, ResolutionStatus, ResolutionStep } from './models.ts';
 import { normalizeRequestQuery, type PathQuery, type PathQueryInput, type RequestEnvironment } from './query.ts';
-import { ResolverRegistry, type PathResolver, type ResolutionResult } from './resolver.ts';
+import { ResolverRegistry } from './resolver.ts';
 
 // Multiple ingress and proxy passes can revisit infrastructure before the backend.
 export const DEFAULT_MAX_DEPTH = 48;
@@ -70,6 +70,7 @@ export function resolveRequestPathWithIndex(
 ): RequestTrace {
   const query = normalizeRequestQuery(input);
   const registry = options?.registry ?? new ResolverRegistry();
+  const resolvers = registry.list();
   const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
   const maxPaths = options?.maxPaths ?? DEFAULT_MAX_PATHS;
   const environment = options?.environment ?? query.environment ?? null;
@@ -125,19 +126,10 @@ export function resolveRequestPathWithIndex(
       edgeAllowed,
     };
 
-    const invocations: { resolver: PathResolver; result: ResolutionResult }[] = [];
-    for (const resolver of registry.list()) {
-      if (!resolver.canResolve(context)) continue;
-      invocations.push({ resolver, result: resolver.resolve(context) });
-    }
+    const eligible = resolvers.filter(resolver => resolver.canResolve(context));
+    const exclusive = eligible.find(resolver => resolver.exclusive);
+    const invocations = (exclusive ? [exclusive] : eligible).map(resolver => ({ resolver, result: resolver.resolve(context) }));
 
-    // A gateway lookup failure must remain visible even when another resolver
-    // can also inspect the same endpoint.
-    for (const item of invocations) {
-      if (item.resolver.name === 'KongResolver' && item.result.moves.length === 0) {
-        for (const message of item.result.warnings ?? []) pushWarning(message);
-      }
-    }
     const producedMoves = invocations.some(item => item.result.moves.length > 0);
     if (!producedMoves) {
       if (invocations.length === 0) {
@@ -187,6 +179,7 @@ export function resolveRequestPathWithIndex(
         outputNodeIds: moves.map(move => move.node.id),
         rule: result.rule,
         confidence: result.confidence ?? 'UNKNOWN',
+        ...(result.configurationKey ? { configurationKey: result.configurationKey } : {}),
         evidence: result.evidence ?? [],
         warnings: result.warnings ?? [],
       };

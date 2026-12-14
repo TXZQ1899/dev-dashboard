@@ -9,7 +9,7 @@ type Job = {id: string; unitName?: string; environment: string; sourceVersion: s
 type State = {job: Job; reportReady?: boolean};
 type HistoryJob = {id: string; startedAt?: string; finishedAt?: string; status: string; sourceVersion?: string; selectedItems?: string[]; reportReady: boolean};
 type History = {jobs: HistoryJob[]; nextCursor: string | null};
-const items = ['Nginx', '配置引用', 'Kong网关', 'API 流量', 'DNS', '进程与 JVM', '日志采集与分析', '应用配置与关联组件', 'Dubbo', 'TCP 检查'];
+const items = ['Nginx', '配置引用', 'Kong网关', 'API 流量', 'DNS', '进程与 JVM', '日志采集与分析', '应用配置与关联组件', 'Dubbo', 'XXL-Job 任务定义', 'TCP 检查'];
 const defaultItems = ['Nginx', '配置引用', 'Kong网关', 'DNS', 'Dubbo'];
 const status: Record<string, string> = {skipped:'未选择', pending:'待巡检', running:'巡检中', complete:'已完成', partial:'部分完成', failed:'失败', unresolved:'待确认', unknown:'未确认', cancelled:'已取消'};
 const envLabels: Record<string, string> = {PRODUCT:'生产环境', TEST:'测试环境', SIMULATION:'仿真环境'};
@@ -140,7 +140,7 @@ export function EnvironmentInspection({ unitId, environment }: {unitId: string; 
         <label>巡检时长 <select value={duration} onChange={event => setDuration(Number(event.target.value))}>{[30,60,120,300].map(value => <option key={value} value={value}>{value} 秒</option>)}</select></label>
         <p>选择巡检节点：</p>{preview.nodes.map(node => <p key={node.instanceId}><label><input type="checkbox" checked={nodeIds.includes(node.instanceId)} onChange={event => setNodeIds(event.target.checked ? [...nodeIds, node.instanceId] : nodeIds.filter(id => id !== node.instanceId))} /> {node.ip || '未提供 IP'} · PID {node.pid ?? '待确认'}{node.reason ? ` · ${node.reason}` : ''}</label></p>)}
       </fieldset>}
-      <p className="check-note">API 流量需要查询 Kong；Dubbo 需要分析应用配置。无法确认进程的节点会保留为待确认。</p>
+      <p className="check-note">API 流量需要查询 Kong；Dubbo 需要分析应用配置；XXL-Job 任务定义基于应用配置中的绑定声明，不查询调度台。无法确认进程的节点会保留为待确认。</p>
       <Button type="button" disabled={starting || !!activeId || !selected.length || (tcpSelected && !nodeIds.length)} onClick={start}>{starting ? '正在启动…' : '开始巡检'}</Button>{activeId && <p className="check-note">当前环境已有巡检运行中，请等待结束。</p>}
     </> : !error && <p>正在读取巡检项目…</p> : <>
       <p className="check-note">状态：{status[job.status] || job.status} · 来源版本：{job.sourceVersion}{jobHasTcp && job.tcpDuration ? ` · TCP 每节点 ${job.tcpDuration} 秒` : ''}{job.apiTrafficDays && job.items.some(item => item.name === 'API 流量' && item.status !== 'skipped') ? ` · API 流量近 ${job.apiTrafficDays} 天` : ''}{jobHasTcp && '。无法确认进程的实例保留为待确认。'}</p>

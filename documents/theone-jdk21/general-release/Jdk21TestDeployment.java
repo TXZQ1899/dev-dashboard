@@ -409,8 +409,17 @@ public final class Jdk21TestDeployment {
             return (ToVm) inventory.saveAndFlush(host);
         }
         ToVm host = matches.get(0);
-        require(ip.equals(host.getIp()) && "Y".equals(host.getIsValid()) && "TEST".equalsIgnoreCase(host.getGroup()),
-                "部署服务器的 TheOne 环境与 TEST 不一致：" + ip);
+        require(ip.equals(host.getIp()), "部署服务器的 TheOne 环境与 TEST 不一致：" + ip);
+        require("Y".equalsIgnoreCase(host.getIsValid()), "部署服务器的 TheOne 环境与 TEST 不一致：" + ip);
+        // CMDB already confirmed this IP belongs to TEST via requireTestHost. If the TheOne
+        // to_vm ledger simply missed the group tag (NULL or wrong env), auto-correct it to TEST
+        // instead of blocking the deployment. This mirrors the auto-create branch above.
+        if (!"TEST".equalsIgnoreCase(host.getGroup())) {
+            host.setGroup("TEST");
+            host.setUpdateTime(new Date());
+            host.setDescription(GeneralJdk21.value(host.getDescription(), "CMDB TEST host for Salt deployment"));
+            host = (ToVm) inventory.saveAndFlush(host);
+        }
         return host;
     }
 

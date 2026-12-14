@@ -2,6 +2,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { buildGraphIndex } = require('../lib/topology/path-explorer.ts');
 const { KongResolver, KONG_GATEWAYS, KONG_NO_TARGET, kongEnvironmentWarnings, loadKongData } = require('../lib/topology/request/kong.ts');
+const { resolveRequestPathWithIndex } = require('../lib/topology/request/engine.ts');
+const { ResolverRegistry } = require('../lib/topology/request/resolver.ts');
 const graph = { nodes: [], edges: [], stats: {}, generatedAt: '' };
 const index = buildGraphIndex(graph);
 const gateway = KONG_GATEWAYS.find(item => item.ip === '10.179.4.220');
@@ -41,6 +43,34 @@ test('two gateways in one environment resolve from the observation for the reach
   assert.equal(result.moves[0].node.identity.ip, '192.0.2.73');
   assert.equal(result.evidence[0].reference, `http://${second.ip}:${second.adminPort}`);
   assert.equal(resolver.resolve(context).moves[0].node.identity.ip, '10.1.2.3');
+});
+
+test('Kong takes precedence at its proxy endpoint and retains failed lookups', () => {
+  const endpoint = { ...context.current, id: 'gateway', evidence: [] };
+  const placeholder = { id: 'generic-host', type: 'HOST' };
+  const resolve = entry => resolveRequestPathWithIndex(index, 'http://example.test/prod/orders/1', {
+    start: endpoint,
+    registry: new ResolverRegistry()
+      .register({ name: 'NginxResolver', canResolve: ctx => ctx.current === endpoint,
+        resolve: () => ({ rule: 'nginx:host', moves: [{ node: placeholder }] }) })
+      .register(new KongResolver(entry)),
+  });
+  const success = resolve(data());
+  assert.equal(success.paths.length, 1);
+  assert.equal(success.paths[0].steps[0].rule, 'kong:targets');
+  assert.match(success.paths[0].steps[0].configurationKey, /^[a-f0-9]{64}$/);
+  const failed = resolve({ ...data(), error: 'timeout' });
+  assert.equal(failed.paths.length, 1);
+  assert.equal(failed.paths[0].stoppedAt, endpoint.id);
+  assert.match(failed.paths[0].warnings.join(' '), /Kong Admin API.*timeout/);
+});
+
+test('Kong configuration comparison ignores observation order and preserves forwarding differences', () => {
+  const base = data();
+  const key = value => new KongResolver(value).resolve(context).configurationKey;
+  assert.equal(key(base), key({ ...base, targets: { up: [...base.targets.up].reverse() } }));
+  assert.notEqual(key(base), key({ ...base, routes: [{ ...route, strip_path: false }] }));
+  assert.notEqual(key(base), key({ ...base, targets: { up: [{ ...base.targets.up[0], weight: 1 }] } }));
 });
 
 test('Kong leaves competing or request-dependent routes unresolved', () => {

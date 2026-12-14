@@ -71,9 +71,31 @@ public final class Jdk21Routing {
             }
             return null;
         }
-        if (!"app".equalsIgnoreCase(appType) || !scoped(configId, appId) || JENKINS.isEmpty() || RESOURCE_ID.isEmpty())
+        if (!"app".equalsIgnoreCase(appType)) {
+            throw new IllegalStateException("JDK21 preview requires a JAR application");
+        }
+        if (scoped(configId, appId)) {
+            if (JENKINS.isEmpty() || RESOURCE_ID.isEmpty())
+                throw new IllegalStateException("JDK21 TEST has no scoped Jenkins or resource mapping");
+            return Long.valueOf(RESOURCE_ID);
+        }
+        // A JDK 21 TEST configuration tied to a known pilot config id but with the wrong
+        // owner is a data inconsistency, not a new deployment — fail fast (StageTwoProbe).
+        if (isPilotConfigId(configId)) {
             throw new IllegalStateException("JDK21 TEST has no scoped Jenkins or resource mapping");
-        return Long.valueOf(RESOURCE_ID);
+        }
+        // Other JDK 21 TEST configurations keep their original resource type (e.g. springboot).
+        // Returning null lets the native flow resolve the action from the deployment's own
+        // scene resource, so legacy JDK 21 deployments can be shrunk or redeployed.
+        return null;
+    }
+
+    private static boolean isPilotConfigId(Object configId) {
+        if (configId == null) return false;
+        String id = configId.toString();
+        return !INSTANCE_ID.isEmpty() && INSTANCE_ID.equals(id)
+            || !PHOENIX_CONFIG.isEmpty() && PHOENIX_CONFIG.equals(id)
+            || "18555".equals(id);
     }
 
     public static String jenkins() {

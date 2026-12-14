@@ -45,6 +45,8 @@
 
 ## 2. 副本准备与发布方式
 
+后续在线补丁的定位、Javassist 构建、发布验收及回退流程见 [TheOne 副本 DevOps 平台改造与在线补丁指南](theone-jdk21/TheOne副本平台改造与在线补丁指南.md)。
+
 | 项目 | 实施 |
 |---|---|
 | 应用树 | 从 `/var/www/webapps` 复制 `theone-web`、`ops-admin`、`cmdb-web` 到 `/opt/devops-jdk21-lab/apps/`，排除应用类目录内的运行日志。 |

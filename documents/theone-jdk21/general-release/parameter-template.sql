@@ -8,12 +8,7 @@ SET @template_lock = GET_LOCK('theone-jdk21-native-resource-props', 10);
 START TRANSACTION;
 
 CREATE TEMPORARY TABLE jdk21_parameter_template_missing AS
-SELECT dst.id AS resource_type_id, canonical.prop_name,
-       CASE WHEN canonical.prop_name IN ('other-app-params','other-jvm-params')
-            THEN CONCAT(canonical.description, '此字段由生产发布读取，当前环境沿用目标机运行配置。')
-            WHEN canonical.prop_name IN ('Xss', 'AddOpens') OR canonical.prop_name LIKE 'spring.cloud.nacos.%'
-            THEN '模板字段。此环境的内置部署从目标机运行配置读取对应设置。'
-            ELSE canonical.description END AS description
+SELECT dst.id AS resource_type_id, canonical.prop_name, canonical.description
 FROM to_resource_type src
 JOIN to_resource_prop canonical ON canonical.resource_type_id=src.id AND canonical.is_valid='Y'
 JOIN to_resource_type dst ON dst.is_valid='Y'

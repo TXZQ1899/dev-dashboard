@@ -93,7 +93,7 @@ def scan_nginx(data, folder, snapshot, endpoints):
 
 def scan_collected_nginx(snapshot, endpoints):
     """Use every collected JumpServer route, the source of nginx-routes-full.csv."""
-    rows, warnings, servers, instances, files = [], [], set(), set(), 0
+    rows, locations, warnings, servers, instances, files = [], [], [], set(), set(), 0
     for asset in snapshot.get('assets', []):
         ins = asset.get('inspection') or {}
         routes = ins.get('nginxRoutes') or []
@@ -107,13 +107,15 @@ def scan_collected_nginx(snapshot, endpoints):
         if ins.get('configurationCount') is None: warnings.append('部分 Nginx 配置文件数量未知')
         for route in routes:
             if route.get('instance'): instances.add((identity, route['instance']))
+            locations.append({'serverIp':asset.get('ip',''), 'instance':route.get('instance',''),
+                'file':route.get('file',''), 'uri':route.get('uri','')})
             matched = [(str(b.get('host')),str(b.get('port'))) for b in route.get('backends',[]) if (str(b.get('host')),str(b.get('port'))) in endpoints]
             if not matched: continue
             rows.append({'serverIp':asset.get('ip',''), 'file':route.get('file',''), 'uri':route.get('uri',''),
                 'domains':route.get('domains',[]), 'target':route.get('target',''), 'backends':route.get('backends',[]),
                 'matchedEndpoints':matched, 'snippet':'', 'snippetStatus':'UNKNOWN', 'checkedAt':ins.get('checkedAt',''),
                 'source':'JumpServer 快照', 'evidence':'快照解析路由', 'instance':route.get('instance','')})
-    return rows, sorted(set(warnings)), files, len(servers), len(instances)
+    return rows, sorted(set(warnings)), files, len(servers), len(instances), locations
 
 
 def scan(data, app_id, environment):
@@ -155,7 +157,7 @@ def scan(data, app_id, environment):
         statuses[status] = statuses.get(status, 0) + 1
     from api_evidence import read_backend
     api_monitor = read_backend(data, version, app_id, endpoints, snapshot)
-    nginx, nginx_warnings, nginx_files, nginx_servers, nginx_instances = scan_collected_nginx(snapshot, endpoints)
+    nginx, nginx_warnings, nginx_files, nginx_servers, nginx_instances, nginx_locations = scan_collected_nginx(snapshot, endpoints)
     nginx_errors = []
     references = []
     root = data / 'application-config'
@@ -209,6 +211,7 @@ def scan(data, app_id, environment):
                 config_errors.append('读取失败 %s/%s：%s' % (app_dir.name, rel, type(exc).__name__))
     return {'version': version, 'appId': app_id, 'appName': app.get('name'), 'environment': environment,
             'endpoints': sorted(endpoints), 'endpointSources': [{'ip':ip, 'port':port, 'sources':sorted(endpoint_sources.get((ip,port), []))} for ip, port in sorted(endpoints)], 'hosts': sorted(hosts), 'warnings': warnings, 'nginx': nginx,
+            'nginxLocations': nginx_locations,
             'nginxStatuses': statuses, 'nginxErrors': nginx_errors, 'nginxWarnings':nginx_warnings,'nginxFilesScanned':nginx_files, 'nginxServersScanned':nginx_servers, 'nginxInstancesScanned':nginx_instances, 'apiMonitor':api_monitor, 'references': references, 'configErrors': config_errors, 'configFilesScanned': scanned}
 
 

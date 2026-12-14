@@ -25,6 +25,7 @@ export type ResolutionStep = {
   /** Stable identifier of the rule the resolver applied. */
   rule: string;
   confidence: Confidence;
+  configurationKey?: string;
   evidence: Evidence[];
   warnings: string[];
 };

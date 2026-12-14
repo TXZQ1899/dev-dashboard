@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from base64 import b64encode
 import hashlib
 import os
 from pathlib import Path
@@ -187,10 +188,12 @@ start_jvm fixture "$profile"
         heap_dump = self.root / 'heap-dumps'
         dubbo = '--dubbo.registry.address=zookeeper://10.179.4.245:2181'
         value = '--parameter2=with spaces = and a literal $(false)'
+        extra = ('-Danchor.domainName=fixture-app', '-Djava.awt.headless=true',
+                 '-Dspring.cloud.inetutils.preferred-networks=10.58.9.')
         result = self.run_install('PRODUCT', '101', '9001', '/prod-app', '', '',
                                   '--app-property=' + dubbo[2:], '--app-property=' + value[2:],
                                   f'--jvm-xx=HeapDumpPath={heap_dump}', '--jvm-xx=MaxRAMPercentage=60.0',
-                                  '--jvm-xx=+UseZGC', **production)
+                                  '--jvm-xx=+UseZGC', *('--jvm-extra=' + entry for entry in extra), **production)
         self.assert_success(result)
         home = self.root / 'opt/product/42/fixture-app'
         runtime = home / '.theone-jdk21-runs/101/config'
@@ -214,6 +217,7 @@ start_jvm fixture "$profile"
         jar = argv.index('-jar')
         self.assertIn(dubbo, argv[jar + 2:])
         self.assertIn(value, argv[jar + 2:])
+        self.assertEqual([arg for arg in argv[:jar] if arg in extra], list(extra))
         self.assertIn('--spring.profiles.active=prod', argv[jar + 2:])
         self.assertIn('-XX:+UseZGC', argv[:jar])
         self.assertIn('-XX:MaxRAMPercentage=60.0', argv[:jar])
@@ -221,6 +225,50 @@ start_jvm fixture "$profile"
         self.assertNotIn('-XX:+UseG1GC', argv)
         self.assertNotIn('-XX:MaxRAMPercentage=50.0', argv)
         self.assertEqual(sum(arg.startswith('-XX:HeapDumpPath=') for arg in argv), 1)
+
+    def test_nonproduction_launch_uses_page_values_and_overrides_existing_nacos(self):
+        for environment in ('TEST', 'SIMULATION'):
+            with self.subTest(environment=environment):
+                self.assert_success(self.run_install(environment, '7001', '', '', ''))
+                home = self.home if environment == 'SIMULATION' else self.root / 'test-apps/fixture-app'
+                (home / 'logs').mkdir()
+                with (home / 'bin/runtime.env').open('a') as config:
+                    config.write("APP_ARGS+=' --spring.cloud.nacos.config.group=old'\n")
+                extras = ['-Danchor.domainName=fixture-app', '-Djava.awt.headless=true',
+                          '-DLOG_HOME=/opt/legacy/logs', '-Dcatalina.base=/opt/legacy']
+                options = ['--spring.cloud.nacos.config.group=test', '--jvm-xx=MaxGCPauseMillis=200',
+                           '--jvm-xss=512k', *('--jvm-extra=' + entry for entry in extras)]
+                if environment == 'SIMULATION':
+                    options.append('--runtime-profile=test')
+                encoded = b64encode('\n'.join(options).encode()).decode()
+                capture = self.root / 'capture'
+                capture.unlink(missing_ok=True)
+                probe = self.root / 'launch-nonproduction.sh'
+                functions = self.script.read_text().split('\ncase $mode in\n', 1)[0]
+                probe.write_text(functions + '''
+setsid() { printf '%s\\0' "$@" > "$CAPTURE"; }
+verify() { [[ -s $CAPTURE ]]; }
+port_free() { return 0; }
+activate_release() { return 0; }
+runtime
+start_release fixture
+''')
+                env = dict(os.environ, THEONE_DEPLOY_ENV=environment, THEONE_JDK21_XMX='384m',
+                           THEONE_JDK21_RUNTIME_OPTIONS=encoded, CAPTURE=str(capture))
+                env['PATH'] = f'{self.tools}:{env["PATH"]}'
+                result = subprocess.run(['bash', str(probe), 'fixture', 'fixture-app'], env=env,
+                                        text=True, capture_output=True, timeout=12)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                argv = capture.read_text().split('\0')
+                jvm, app = argv[:argv.index('-jar')], argv[argv.index('-jar') + 2:]
+                self.assertEqual([arg for arg in jvm if arg in extras], extras)
+                self.assertIn('-Xmx384m', jvm)
+                self.assertIn('-Xss512k', jvm)
+                self.assertIn('-XX:MaxGCPauseMillis=200', jvm)
+                self.assertEqual([arg for arg in app if arg.startswith('--spring.profiles.active=')],
+                                 ['--spring.profiles.active=test'])
+                self.assertEqual([arg for arg in app if arg.startswith('--spring.cloud.nacos.config.group=')],
+                                 ['--spring.cloud.nacos.config.group=test'])
 
     def test_production_extra_arguments_reject_managed_properties_and_conflicting_collectors(self):
         production = {'THEONE_JDK21_PRODUCT_DEPLOY_ID': '42'}

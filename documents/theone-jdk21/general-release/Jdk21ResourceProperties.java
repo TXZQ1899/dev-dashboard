@@ -46,6 +46,11 @@ public final class Jdk21ResourceProperties {
             "spring.cloud.nacos.discovery.server-addr", "spring.cloud.nacos.discovery.namespace", "spring.cloud.nacos.discovery.group"
     };
     private static final Pattern MODULE_OPEN = Pattern.compile("[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+=ALL-UNNAMED");
+    private static final Pattern EXTRA_JVM_TOKEN = Pattern.compile(
+            "-D(?:file\\.encoding=UTF-8|user\\.timezone=Asia/Shanghai|java\\.security\\.egd=file:/dev/\\./urandom"
+            + "|(?:LOG_HOME|catalina\\.(?:base|home)|java\\.io\\.tmpdir)=/opt/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+"
+            + "|anchor\\.domainName=[A-Za-z0-9][A-Za-z0-9_.-]*|java\\.awt\\.headless=(?:true|false)"
+            + "|spring\\.cloud\\.inetutils\\.preferred-networks=[A-Za-z0-9._:/,-]+)");
     private static final Pattern APP_OPTION_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
     private static final Pattern GC_COLLECTOR = Pattern.compile("Use(?:G1|Z|Parallel|Serial|Shenandoah)GC");
     private static final Pattern JVM_OPTION = Pattern.compile(
@@ -356,13 +361,18 @@ public final class Jdk21ResourceProperties {
         return value != null && EMBEDDED_CREDENTIAL.matcher(value).find();
     }
 
-    static List<String> productRuntime(JdbcTemplate db, Long resource) {
+    private static Map<String, String> runtimeValues(JdbcTemplate db, Long resource) {
         Map<String, String> values = new HashMap<String, String>();
         for (Map<String, Object> property : properties(db, resource)) {
             String name = (String) property.get("prop_name");
             require(!values.containsKey(name), "JDK 21 生产资源存在重复参数：" + name);
             values.put(name, GeneralJdk21.value((String) property.get("config_value"), "").trim());
         }
+        return values;
+    }
+
+    static List<String> productRuntime(JdbcTemplate db, Long resource) {
+        Map<String, String> values = runtimeValues(db, resource);
         String initial = GeneralJdk21.value(values.get("Xms"), "");
         String maximum = GeneralJdk21.value(values.get("Xmx"), "");
         require(initial.isEmpty() || heap(initial) > 0, "生产参数 Xms 必须使用 k、m 或 g 单位");
@@ -372,6 +382,22 @@ public final class Jdk21ResourceProperties {
         List<String> args = new ArrayList<String>();
         args.add(initial);
         args.add(maximum);
+        appendRuntimeOptions(args, values);
+        return args;
+    }
+
+    static List<String> nonProductionRuntime(JdbcTemplate db, Long resource, boolean simulation) {
+        Map<String, String> values = runtimeValues(db, resource);
+        List<String> args = new ArrayList<String>();
+        String profile = GeneralJdk21.value(values.get("activeEnv"), "");
+        if (simulation && ("test".equals(profile) || "uat".equals(profile))) {
+            args.add("--runtime-profile=" + profile);
+        }
+        appendRuntimeOptions(args, values);
+        return args;
+    }
+
+    static void appendRuntimeOptions(List<String> args, Map<String, String> values) {
         String stack = GeneralJdk21.value(values.get("Xss"), "");
         if (!stack.isEmpty()) {
             require(heap(stack) > 0 && stack.matches("[1-9][0-9]{0,8}[kKmM]"), "生产参数 Xss 必须使用 k 或 m 单位");
@@ -396,7 +422,17 @@ public final class Jdk21ResourceProperties {
             args.add("--" + name + "=" + value);
         }
         appendProductOptions(args, values.get("other-app-params"), values.get("other-jvm-params"));
-        return args;
+        String extra = GeneralJdk21.value(values.get("extraJvmOpts"), "");
+        if (!extra.isEmpty()) {
+            Set<String> unique = new HashSet<String>();
+            for (String token : extra.trim().split("\\s+")) {
+                require(EXTRA_JVM_TOKEN.matcher(token).matches() && !token.endsWith("/..") && !token.contains("/../")
+                                && !CREDENTIAL_FIELD.matcher(token).find(),
+                        "extraJvmOpts 含不支持的系统属性、路径或疑似凭据");
+                require(unique.add(token.substring(0, token.indexOf('='))), "extraJvmOpts 存在重复系统属性");
+                args.add("--jvm-extra=" + token);
+            }
+        }
     }
 
     static void appendProductOptions(List<String> args, String appOptions, String jvmOptions) {
@@ -493,7 +529,7 @@ public final class Jdk21ResourceProperties {
 
     private static boolean skipLegacyInheritance(String key) {
         return "dp_jobname".equals(key) || "dp_jenkins_url".equals(key) || "version_code".equals(key)
-                || "other-app-params".equals(key) || "other-jvm-params".equals(key);
+                || "other-app-params".equals(key) || "other-jvm-params".equals(key) || "extrajvmopts".equals(key);
     }
 
     private static List<Map<String, Object>> properties(JdbcTemplate db, Long resource) {

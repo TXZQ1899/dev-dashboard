@@ -185,7 +185,7 @@ final class Jdk21TestKong {
         JSONObject service = get(servicePath);
         JSONObject route = get(routePath);
         validateService(service, upstream, context);
-        if (route != null) validateRoute(route, service, publicPath);
+        if (route != null) validateRoute(route, service, publicPath, true);
 
         if (upstreamState == null) {
             createUpstream(upstream);
@@ -195,7 +195,7 @@ final class Jdk21TestKong {
             validateService(service, upstream, context);
         }
         if (route == null) {
-            validateRoute(createRoute(name, publicPath), service, publicPath);
+            validateRoute(createRoute(name, publicPath), service, publicPath, false);
         }
     }
 
@@ -233,16 +233,17 @@ final class Jdk21TestKong {
         }
     }
 
-    private static void validateRoute(JSONObject route, JSONObject service, String path) {
+    private static void validateRoute(JSONObject route, JSONObject service, String path, boolean allowTrailingSlash) {
         JSONObject owner = route.getJSONObject("service");
         JSONArray paths = route.getJSONArray("paths");
+        boolean matchesPath = paths != null && (paths.contains(path) || (allowTrailingSlash && paths.contains(path + "/")));
         require(service != null && service.getString("id") != null && owner != null
-                && service.getString("id").equals(owner.getString("id")) && paths != null && paths.contains(path)
+                && service.getString("id").equals(owner.getString("id")) && matchesPath
                 && Boolean.TRUE.equals(route.getBoolean("strip_path")), "现有 Kong Route 与应用 Service 或路径不匹配");
     }
 
     private static void validateManagedRoute(JSONObject route, JSONObject service, String path) {
-        validateRoute(route, service, path);
+        validateRoute(route, service, path, false);
         require(route.getJSONArray("paths").size() == 1, "现有生产 Kong Route 的路径配置不匹配：" + path);
     }
 

@@ -42,6 +42,8 @@ export type ResolutionResult = {
   stopReason?: string;
   /** Confidence of the step; defaults to UNKNOWN when omitted. */
   confidence?: Confidence;
+  /** Comparable observed forwarding configuration, independent of its host. */
+  configurationKey?: string;
   evidence?: Evidence[];
   warnings?: string[];
 };
@@ -68,6 +70,8 @@ export type ResolverContext = {
 
 export interface PathResolver {
   readonly name: string;
+  /** A verified service endpoint takes precedence over generic host resolution. */
+  readonly exclusive?: boolean;
   /** Whether this resolver should run for the current branch state. */
   canResolve(context: ResolverContext): boolean;
   resolve(context: ResolverContext): ResolutionResult;

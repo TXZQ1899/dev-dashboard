@@ -263,7 +263,8 @@ public final class DeployJarAppWithJDK21 {
         require(appName != null && appName.matches("[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}"), "应用名不能映射到目标机的发布目录");
         String script = targetScript();
         SaltExecScriptExecutor salt = SpringUtil.getBean(SaltExecScriptExecutor.class);
-        String runner = "/bin/echo " + quote(script) + " | base64 -d | " + runtimeProperties(props) + "/bin/bash -s -- ";
+        String runner = "/bin/echo " + quote(script) + " | base64 -d | "
+                + nonProductionRuntimeProperties(props, Jdk21TestDeployment.db(), resourceId, false) + "/bin/bash -s -- ";
         String appArg = quote(appName);
         String target = appArg + " " + executionId;
         String planType = String.valueOf(record.get("plan_type"));
@@ -337,7 +338,7 @@ public final class DeployJarAppWithJDK21 {
         require(appName != null && appName.matches("[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}"), "仿真应用名无效");
         SaltExecScriptExecutor salt = SpringUtil.getBean(SaltExecScriptExecutor.class);
         String runner = "/bin/echo " + quote(targetScript()) + " | base64 -d | THEONE_DEPLOY_ENV=SIMULATION "
-                + runtimeProperties(props) + "/bin/bash -s -- ";
+                + nonProductionRuntimeProperties(props, db, resource, true) + "/bin/bash -s -- ";
         String target = quote(appName) + " " + execution;
         String planType = Jdk21Simulation.string(record, "plan_type");
         if (!Jdk21Simulation.PLAN.equals(planType)) {
@@ -688,6 +689,17 @@ public final class DeployJarAppWithJDK21 {
                     .append('=').append(quote(size)).append(' ');
         }
         return assignments.toString();
+    }
+
+    private static String nonProductionRuntimeProperties(Map<String, String> properties, JdbcTemplate db,
+                                                         long resource, boolean simulation) {
+        String heap = runtimeProperties(properties);
+        List<String> args = Jdk21ResourceProperties.nonProductionRuntime(db, resource, simulation);
+        if (args.isEmpty()) return heap;
+        StringBuilder options = new StringBuilder();
+        for (String arg : args) options.append(arg).append('\n');
+        String encoded = DatatypeConverter.printBase64Binary(options.toString().getBytes(UTF8));
+        return heap + "THEONE_JDK21_RUNTIME_OPTIONS=" + quote(encoded) + " ";
     }
 
     private static String targetScript() throws IOException {

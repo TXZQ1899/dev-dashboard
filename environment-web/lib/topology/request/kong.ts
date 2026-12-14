@@ -1,28 +1,19 @@
 /** Query-time, read-only Kong Admin observations. No state is persisted in topology. */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import type { PathQuery, RequestEnvironment } from './query.ts';
 import type { Evidence } from '../types.ts';
 import { resolveEndpointNodes } from './endpoint.ts';
 import type { PathResolver, ResolverContext, ResolutionResult } from './resolver.ts';
+import { KONG_GATEWAYS, matchesKongGateway, type KongGateway } from './kong-gateways.ts';
 
-export type KongGateway = { environment: RequestEnvironment; ip: string; proxyPort: number; adminPort: number; viaJumpserver?: boolean };
-export const KONG_GATEWAYS: readonly KongGateway[] = [
-  { environment: 'PRODUCT', ip: '10.179.4.220', proxyPort: 8000, adminPort: 8001 },
-  { environment: 'PRODUCT', ip: '10.179.4.73', proxyPort: 8000, adminPort: 8001 },
-  { environment: 'PRODUCT', ip: '10.58.16.5', proxyPort: 8000, adminPort: 8001, viaJumpserver: true },
-  { environment: 'PRODUCT', ip: '10.58.6.145', proxyPort: 8000, adminPort: 8001, viaJumpserver: true },
-  { environment: 'TEST', ip: '10.179.2.144', proxyPort: 8000, adminPort: 8001 },
-];
+export { KONG_GATEWAYS, matchesKongGateway, type KongGateway } from './kong-gateways.ts';
 export const KONG_NO_TARGET = 'kong:no-target';
 export const KONG_NO_ROUTE = 'kong:no-route';
 type Row = Record<string, any>; // Admin API fields are validated before use.
 export type KongData = { gateway: KongGateway; observedAt: string; routes: Row[]; services: Record<string, Row>; targets: Record<string, Row[]>; serviceErrors?: Record<string, string>; error?: string };
-
-export function matchesKongGateway(node: { type: string; identity: Record<string, unknown> }, gateway: KongGateway): boolean {
-  return node.type === 'ENDPOINT' && String(node.identity.ip) === gateway.ip && Number(node.identity.port) === gateway.proxyPort;
-}
 
 /** Report gateways reached under a different (or unspecified) environment. */
 export function kongEnvironmentWarnings(paths: { nodes: { type: string; identity: Record<string, unknown> }[] }[], environment?: RequestEnvironment | null): string[] {
@@ -176,6 +167,7 @@ export async function loadKongExportData(gateway: KongGateway, queries: PathQuer
 
 export class KongResolver implements PathResolver {
   readonly name = 'KongResolver';
+  readonly exclusive = true;
   private readonly observations: readonly KongData[];
   constructor(data: KongData | KongData[]) { this.observations = Array.isArray(data) ? data : [data]; }
   private forEndpoint(context: ResolverContext): KongData | undefined {
@@ -226,6 +218,13 @@ export class KongResolver implements PathResolver {
       evidence.push(targetEvidence);
     }
     if (!moves.length) return fail('Kong upstream has no supported positive-weight IP targets.');
-    return { rule: 'kong:targets', moves, confidence: 'INFERRED', evidence, warnings: [`Kong route ${route.name || route.id} → service ${service.name || service.id} → upstream ${service.host}; target health and uncollected plugins are not verified.`] };
+    const forwarding = [route.name || route.id, service.name || service.id, service.host,
+      [...route.paths].sort(), Array.isArray(route.protocols) ? [...route.protocols].sort() : [],
+      route.strip_path, route.preserve_host, route.path_handling,
+      service.protocol, service.port, service.path,
+      targets.filter(target => Number(target.weight) > 0).map(target => JSON.stringify([target.target, Number(target.weight)])).sort()];
+    const configurationKey = createHash('sha256').update(JSON.stringify(forwarding)).digest('hex');
+    return { rule: 'kong:targets', moves, confidence: 'INFERRED', configurationKey, evidence,
+      warnings: [`Kong route ${route.name || route.id} → service ${service.name || service.id} → upstream ${service.host}; target health and uncollected plugins are not verified.`] };
   }
 }

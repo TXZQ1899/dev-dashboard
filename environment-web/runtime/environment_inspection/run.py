@@ -20,10 +20,11 @@ from tcp_run import collect as collect_tcp
 
 HERE = Path(__file__).resolve().parent
 NON_DUBBO = '非Dubbo 服务'
+NON_XXL = '非XXL-Job 应用'
 STAGE_LABELS = {
     'Nginx 与配置引用': ['Nginx', '配置引用'], 'Kong网关': ['Kong网关'], 'API 流量': ['API 流量'], 'DNS': ['DNS'],
     '进程与 JVM、日志分析': ['当前进程 ', '应用日志 '],
-    '应用配置与关联组件': ['应用配置与关联组件'], 'Dubbo': ['Dubbo'],
+    '应用配置与关联组件': ['应用配置与关联组件'], 'Dubbo': ['Dubbo'], 'XXL-Job 任务定义': ['XXL-Job 任务定义'],
     'TCP 检查': ['TCP '], '生成 Excel 报告': [],
 }
 _stage = None
@@ -154,8 +155,14 @@ def nginx_location_key(row):
 
 
 def nginx_matches(snap):
+    """Merge snapshot-parsed routes with export rows; export rows for a location the
+    snapshot already parsed are dropped: they either duplicate the direct evidence or
+    reach the endpoint only through domain transit, so node changes never touch them."""
     api = snap['apiMonitor']
+    parsed = {(r.get('serverIp') or '', r.get('instance') or '', r.get('file') or '', r.get('uri') or '')
+              for r in snap.get('nginxLocations', [])}
     exported = {}
+    hidden = 0
     for row in api['rows']:
         match = {
             'serverIp': row.get('Nginx服务器IP', ''), 'instance': row.get('Nginx实例', ''),
@@ -165,11 +172,14 @@ def nginx_matches(snap):
             'evidence': '旧版导出匹配当前端点' if api.get('fallback') else '导出匹配当前端点',
             'matchedEndpoints': [],
         }
+        if nginx_location_key(match)[:4] in parsed:
+            hidden += 1
+            continue
         grouped = exported.setdefault(nginx_location_key(match), match)
         endpoint = row.get('服务IP+端口', '').strip()
         if endpoint and endpoint not in grouped['matchedEndpoints']:
             grouped['matchedEndpoints'].append(endpoint)
-    return snap['nginx'] + list(exported.values())
+    return snap['nginx'] + list(exported.values()), hidden
 
 
 def nginx_status(snap, matches):
@@ -293,6 +303,28 @@ def dubbo_summary(config):
     return '；'.join([*roles, '注册中心 '+(', '.join(addresses) or '地址未解析')])
 
 
+def xxl_summary(config):
+    if not config.get('files'):
+        return None
+    evidence = [e for e in config.get('xxlJobEvidence', []) if e.get('value')]
+    if not evidence:
+        return NON_XXL
+    parts = []
+    admins = [e['value'] for e in evidence if e.get('role') == 'ADMIN']
+    if admins:
+        resolved = [a for a in admins if '${' not in a]
+        parts.append('调度中心 ' + (', '.join(resolved) if resolved else '地址未解析'))
+    else:
+        parts.append('调度中心 地址未声明')
+    appnames = [e['value'] for e in evidence if e.get('role') == 'EXECUTOR' and e.get('name') == 'appname']
+    if appnames:
+        parts.append('执行器 AppName ' + ', '.join(dict.fromkeys(appnames)))
+    ports = [e['value'] for e in evidence if e.get('role') == 'EXECUTOR' and e.get('name') == 'port']
+    if ports:
+        parts.append('执行器端口 ' + ', '.join(dict.fromkeys(ports)))
+    return '；'.join(parts)
+
+
 def requested_status(row, config, reports):
     label, state, _ = row
     if label == '应用配置与关联组件' and state in ('COMPLETE', 'PARTIAL') and config and config.get('files'):
@@ -336,7 +368,7 @@ def main():
     parser.add_argument('--tcp-duration', type=int, choices=[30, 60, 120, 300], default=300)
     parser.add_argument('--api-traffic-days', type=int, choices=[1,2,3,7,14,21,30], default=1)
     args = parser.parse_args()
-    selected = set(json.loads(args.items)) if args.items else {'Nginx','配置引用','Kong网关','API 流量','DNS','进程与 JVM','日志采集与分析','应用配置与关联组件','Dubbo','TCP 检查'}
+    selected = set(json.loads(args.items)) if args.items else {'Nginx','配置引用','Kong网关','API 流量','DNS','进程与 JVM','日志采集与分析','应用配置与关联组件','Dubbo','XXL-Job 任务定义','TCP 检查'}
     os.environ['ENVSCOPE_INSPECTION_LOGS'] = '1' if '日志采集与分析' in selected else '0'
     os.umask(0o077)
     os.environ['ENVSCOPE_INSPECTION_VERSION'] = args.version
@@ -353,12 +385,13 @@ def main():
         snap = json.loads(result.stdout)
         log('快照 %s；端点 %d；Nginx 路由 %d；配置引用 %d' % (snap['version'], len(snap['endpoints']), len(snap['nginx']), len(snap['references'])))
         sheets['部署端点'] = [['服务器IP', '端口', '来源']] + [[r['ip'], r['port'], r['sources']] for r in snap['endpointSources']]
-        nginx = nginx_matches(snap)
+        nginx, nginx_hidden = nginx_matches(snap)
         sheets['Nginx'] = [['服务器IP', '配置文件', 'URI', '域名', '目标', '后端', '命中端点', 'location', '片段置信度', '来源时间', '来源', '证据', 'Nginx实例']] + [[r.get(k, '') for k in ('serverIp', 'file', 'uri', 'domains', 'target', 'backends', 'matchedEndpoints', 'snippet', 'snippetStatus', 'checkedAt', 'source', 'evidence', 'instance')] for r in nginx]
         sheets['API监测入口'] = [['Nginx服务器IP','Nginx实例','配置文件','域名','URI','服务IP+端口','应用ID','应用匹配说明','链路状态','链路置信度']] + [[r.get(k,'') for k in ('Nginx服务器IP','Nginx实例','配置文件','域名','URI','服务IP+端口','应用ID','应用匹配说明','链路状态','链路置信度')] for r in snap['apiMonitor']['rows']]
         sheets['配置引用'] = [['应用ID', '应用名', '配置文件', '行号', '配置项', '命中端点', '配置分组']] + [[r.get(k, '') for k in ('appId', 'appName', 'file', 'line', 'content', 'matchedEndpoints', 'group')] for r in snap['references']]
         api_monitor = snap['apiMonitor']
         sheets['Nginx核查限制'] = [['类型','说明'], ['API 监测导出来源版本',api_monitor.get('sourceVersion') or '未知'], ['API 监测导出时间',api_monitor.get('generatedAt') or '未知'], ['版本限制','旧版导出与当前端点匹配，可能已过期' if api_monitor.get('fallback') else '使用同版本导出'], ['匹配范围','清单未匹配不代表无流量']] + [['采集限制',w] for w in snap['nginxWarnings']] + [['读取错误',e] for e in snap['nginxErrors']]
+        if nginx_hidden: sheets['Nginx核查限制'].append(['去重说明', '隐藏 %d 条旧版导出行：当前快照已解析同一 location，调整节点以快照解析路由为准（含域名中转来源）' % nginx_hidden])
         if any(not r.get('应用ID','').strip() for r in api_monitor['rows']): sheets['Nginx核查限制'].append(['应用身份','包含应用身份待确认的端点候选'])
         if 'Nginx' in selected: status.append(nginx_status(snap, nginx))
         refs = [r for r in snap['references'] if str(r.get('appId','')) != str(snap['appId'])]
@@ -476,13 +509,16 @@ def main():
     sheets.update({'当前进程':processes_sheet, '日志文件':files_sheet, 'API访问':apis_sheet, '访问时段':hours_sheet, '异常时段':errors_sheet})
     config = None
     config_error = ''
-    if selected & {'应用配置与关联组件', 'Dubbo'}:
+    if selected & {'应用配置与关联组件', 'Dubbo', 'XXL-Job 任务定义'}:
         if '应用配置与关联组件' in selected:
             stage('应用配置与关联组件')
             log('开始分析当前环境的已保存应用配置')
-        else:
+        elif 'Dubbo' in selected:
             stage('Dubbo')
             log('读取当前环境的配置快照以识别 Dubbo 注册中心')
+        else:
+            stage('XXL-Job 任务定义')
+            log('读取当前环境的配置快照以识别 XXL-Job 配置声明')
         try:
             config = collect_config(args.app_id, args.environment, processes_by_ip)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -533,6 +569,24 @@ def main():
                 detail = stage_failure('Dubbo 注册中心检查失败', exc)
                 status.append(['Dubbo', 'FAILED', '；'.join(filter(None, (summary, detail)))])
                 log(detail)
+    if 'XXL-Job 任务定义' in selected:
+        if selected & {'应用配置与关联组件', 'Dubbo'}:
+            stage('XXL-Job 任务定义')
+        evidence = config if config is not None else {'files': [], 'xxlJobEvidence': [], 'warnings': [config_error] if config_error else []}
+        summary = xxl_summary(evidence)
+        if not evidence['files']:
+            note = '；'.join(evidence['warnings']) or '应用配置快照不可用，XXL-Job 配置未确认'
+            status.append(['XXL-Job 任务定义', 'UNKNOWN', note])
+            log('XXL-Job 任务定义状态：UNKNOWN')
+        elif summary == NON_XXL:
+            status.append(['XXL-Job 任务定义', 'COMPLETE', summary])
+            log('XXL-Job 检查状态：'+NON_XXL)
+        else:
+            sheets['XXL-Job任务定义'] = [['角色', '配置项', '声明值', '配置文件', '行号']] + [
+                [e.get('role', ''), e.get('name', ''), e.get('value', ''), e.get('file', ''), e.get('line', '')]
+                for e in evidence.get('xxlJobEvidence', []) if e.get('value')]
+            status.append(['XXL-Job 任务定义', 'COMPLETE', summary + '；生效状态未核实'])
+            log('XXL-Job 检查已识别 %d 条配置声明' % len(evidence.get('xxlJobEvidence', [])))
     if 'TCP 检查' in selected and 'snap' in locals():
         stage('TCP 检查')
         log(f'开始逐台进行 {args.tcp_duration} 秒 TCP 连接检测' if not args.tcp_reports else f'读取指定的 {args.tcp_duration} 秒 TCP 检测报告')
@@ -564,7 +618,7 @@ def main():
     elif 'TCP 检查' in selected:
         status.append(['TCP ', 'UNKNOWN', '应用端点不可用'])
     stage('生成 Excel 报告')
-    for name in sorted({'Nginx','配置引用','Kong网关','API 流量','DNS','进程与 JVM','日志采集与分析','应用配置与关联组件','Dubbo','TCP 检查'} - selected):
+    for name in sorted({'Nginx','配置引用','Kong网关','API 流量','DNS','进程与 JVM','日志采集与分析','应用配置与关联组件','Dubbo','XXL-Job 任务定义','TCP 检查'} - selected):
         status.append([name, 'SKIPPED', '未选择'])
     sheets['检查详情'] = [list(row) for row in status]
     snap_result, kong_result, dns_result = locals().get('snap'), locals().get('kong'), locals().get('dns')

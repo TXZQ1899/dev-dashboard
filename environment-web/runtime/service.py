@@ -1,6 +1,7 @@
 """Local-only Settings API, persistent versions, and transactional web activation."""
 import gzip
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -36,7 +37,13 @@ except ModuleNotFoundError:
     from runtime.topology_worker import TopologyWorker
     from runtime.snapshot_views import jumpserver_view
 
+try:
+    import nginx_route_modify as route_modify
+except ModuleNotFoundError:
+    from runtime import nginx_route_modify as route_modify
+
 DATA = Path(os.environ.get('ENVSCOPE_DATA', '/data'))
+NGINX_PREVIEW_KEY = os.urandom(32)
 APP = Path(os.environ.get('ENVSCOPE_APP', '/app'))
 ALLOWED_HOSTS = tuple(h for h in os.environ.get('ENVSCOPE_ALLOWED_HOSTS', '').replace(' ', '').split(',') if h)
 FILES = ('snapshot.json', 'repositories.json', 'jumpserver-snapshot.json', 'ecs-snapshot.json')
@@ -301,6 +308,7 @@ class Service:
             write(DATA/'checks'/self.check_job['id']/'job.json', self.check_job)
         self.jvm_cancel = threading.Event()
         self.devops_jvm_lock = threading.Lock()
+        self.nginx_change_locks = {}
         self.jvm_job = read(DATA/'jvm/latest.json')
         if self.jvm_job and self.jvm_job.get('status') == 'running':
             self.jvm_job.update(status='failed', phase='容器重启，JVM 堆分析已中断', finishedAt=now())
@@ -960,7 +968,7 @@ class Service:
             if self.job and self.job.get('status') == 'running' or any(j.get('status') == 'running' for j in self.extra_jobs): raise ValueError('请等待当前采集或版本切换完成')
             data, targets, nodes = self.environment_check_preview(unit_id, environment)
             source = data['activeSnapshot']['version']
-            names = ['Nginx', '配置引用', 'Kong网关', 'API 流量', 'DNS', '进程与 JVM', '日志采集与分析', '应用配置与关联组件', 'Dubbo', 'TCP 检查']
+            names = ['Nginx', '配置引用', 'Kong网关', 'API 流量', 'DNS', '进程与 JVM', '日志采集与分析', '应用配置与关联组件', 'Dubbo', 'XXL-Job 任务定义', 'TCP 检查']
             selected = payload.get('items')
             duration = payload.get('tcpDuration', 300)
             traffic_days = payload.get('apiTrafficDays', 1)
@@ -1540,6 +1548,136 @@ class Service:
             return {**result, 'cacheHit':False}
         finally:
             if terminal: terminal.close()
+
+    def nginx_route_target_context(self, payload, action):
+        """Shared validation for preview/apply: snapshot route, conf whitelist, target."""
+        asset_id = payload.get('asset')
+        if not isinstance(asset_id, str) or not re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', asset_id):
+            raise ValueError('无效的资产 ID')
+        conf, uri = payload.get('conf'), payload.get('uri')
+        member = payload.get('member')
+        batch = 'memberEdits' in payload
+        select_member = batch or member is not None
+        if not isinstance(uri, str) or not uri: raise ValueError('无效的 URI')
+        if payload.get('location', uri) != uri: raise ValueError('location 与所选快照路由不一致')
+        if batch and member is not None: raise ValueError('请使用同一种 upstream 成员提交格式')
+        source = (read(DATA/'current.json', {}) or {}).get('id')
+        if not source: raise ValueError('缺少当前数据版本，请先同步')
+        folder = self.version(source)
+        snapshot = read(folder/'jumpserver-snapshot.json', {})
+        assets = [a for a in snapshot.get('assets', []) if a.get('id') == asset_id]
+        if len(assets) != 1: raise ValueError('当前版本中不存在唯一的目标资产')
+        asset = assets[0]
+        inspection = asset.get('inspection') or {}
+        routes = inspection.get('nginxRoutes') or []
+        route = route_modify.match_route(routes, conf if isinstance(conf, str) else '', uri, select_member=select_member)
+        configuration_version = inspection.get('configurationVersion') or source
+        if not re.fullmatch(r'[A-Za-z0-9-]{1,80}', configuration_version): raise ValueError('无效的配置归档版本')
+        collected = route_modify.load_collected_files(DATA, configuration_version, asset_id, read)
+        route_modify.validate_conf(conf if isinstance(conf, str) else '', collected, route.get('file'))
+        target = {}
+        if not batch:
+            new_host, new_port = route_modify.validate_target(payload.get('newHost'), payload.get('newPort'))
+            target = {'member':member, 'newHost':new_host, 'newPort':new_port}
+        name = route_modify.upstream_name(route) if select_member else ''
+        if select_member:
+            edits = payload['memberEdits'] if batch else [target]
+            target['memberEdits'] = route_modify.validate_member_edits(route.get('backends', []), edits)
+            conf = route_modify.upstream_source(collected, name, route.get('instance'))
+        if action == 'apply':
+            sha = payload.get('oldSha256')
+            if not batch and (not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha)):
+                raise ValueError('缺少预览校验值，请先执行预览')
+            if select_member and not isinstance(payload.get('previewToken'), str):
+                raise ValueError('请先预览 upstream 成员与相关路由')
+        return asset, route, {'version':source, 'configurationVersion':configuration_version, 'conf':conf,
+                              'routeFile':route['file'], 'uri':uri, 'location':uri, 'upstream':name, **target}
+
+    def nginx_route_target_plan(self, terminal, master, route, context):
+        conf, name = context['conf'], context['upstream']
+        if name:
+            related = route_modify.inspect_upstream(terminal, master, route, name, conf)
+            text = route_modify.read_remote_file(terminal, conf)
+            changes = [route_modify.plan_upstream(text, name, member, replacement)
+                       for member, replacement in context['memberEdits'].items()]
+            return sorted(changes, key=lambda change:change['line']), related
+        backend = route['backends'][0]
+        change = route_modify.plan(route_modify.read_remote_file(terminal, conf), context['uri'],
+                                   context['newHost'], context['newPort'], backend['host'], str(backend['port']))
+        return [change], []
+
+    @staticmethod
+    def nginx_preview_token(asset, route, context, changes, related):
+        evidence = json.dumps([asset['id'], route['instance'], context, changes, related], sort_keys=True).encode()
+        return hmac.new(NGINX_PREVIEW_KEY, evidence, 'sha256').hexdigest()
+
+    def nginx_route_target_preview(self, payload):
+        from application_check import open_terminal
+        asset, route, context = self.nginx_route_target_context(payload, 'preview')
+        terminal = None
+        try:
+            terminal, _ = open_terminal(asset, credentials(), read(DATA/'secrets/ip-password-map.json', {}))
+            master = route_modify.nginx_master(terminal, route.get('instance'))
+            changes, related = self.nginx_route_target_plan(terminal, master, route, context)
+            route_modify.remote_write_command(context['conf'], changes)
+        finally:
+            if terminal: terminal.close()
+        single = {'change':changes[0]} if len(changes) == 1 else {}
+        return {**context, **single, 'assetIp':asset.get('ip'), 'changes':changes,
+                'backupPrefix':route_modify.backup_prefix(context['conf']), 'relatedRoutes':related,
+                'previewToken':self.nginx_preview_token(asset, route, context, changes, related)}
+
+    def append_nginx_change_log(self, entry):
+        with self.lock:
+            with open(DATA/'nginx-change-log.jsonl', 'a', encoding='utf-8') as handle:
+                handle.write(json.dumps({**entry, 'at': now()}, ensure_ascii=False)+'\n')
+
+    def nginx_route_target_apply(self, payload):
+        from application_check import open_terminal
+        asset, route, context = self.nginx_route_target_context(payload, 'apply')
+        conf = context['conf']
+        entry = {**context, 'action':'apply', 'assetId':asset['id'], 'assetIp':asset.get('ip')}
+        # Per-asset lock: two applies to the same server never interleave.
+        lock = self.nginx_change_locks.setdefault(asset['id'], threading.Lock())
+        terminal = None
+        try:
+            with lock:
+                terminal, _ = open_terminal(asset, credentials(), read(DATA/'secrets/ip-password-map.json', {}))
+                entry['account'] = (getattr(terminal, 'account', None) or {}).get('username') or ''
+                master = route_modify.nginx_master(terminal, route.get('instance'))
+                changes, related = self.nginx_route_target_plan(terminal, master, route, context)
+                if 'memberEdits' not in payload and changes[0]['oldSha256'] != payload.get('oldSha256'):
+                    raise route_modify.ModifyError('配置内容与预览时不一致，请刷新页面重新预览')
+                token = payload.get('previewToken')
+                if context['upstream'] or token is not None:
+                    expected = self.nginx_preview_token(asset, route, context, changes, related)
+                    if not isinstance(token, str) or not token.isascii() or not hmac.compare_digest(token, expected):
+                        raise route_modify.ModifyError('当前成员、配置或相关路由已变化，请重新预览')
+                if (read(DATA/'current.json', {}) or {}).get('id') != context['version']:
+                    raise route_modify.ModifyError('当前采集版本已切换，请刷新后重新预览')
+                diff = [{key:change[key] for key in ('line', 'old', 'new')} for change in changes]
+                single = diff[0] if len(diff) == 1 else {}
+                entry.update(**single, changes=diff, relatedRoutes=related)
+                command = route_modify.remote_write_command(conf, changes)
+                backup = route_modify.backup_remote_file(terminal, conf)
+                entry['backup'] = backup
+                route_modify.write_remote_changes(terminal, command)
+                result = route_modify.test_and_reload(terminal, master, conf, backup)
+        except route_modify.ModifyError as exc:
+            result = {'status':'rejected', 'testOutput':'', 'error':str(exc)}
+        except (OSError, RuntimeError):
+            if 'backup' not in entry:
+                result = {'status':'rejected', 'testOutput':'', 'error':'JumpServer 会话失败，未执行配置写入'}
+            else:
+                result = {'status':'unknown', 'testOutput':'',
+                          'error':'JumpServer 会话中断，请核实配置与 reload 状态（备份：'+entry['backup']+'）'}
+        finally:
+            if terminal: terminal.close()
+        self.append_nginx_change_log({**entry, **result})
+        if result['status'] == 'rejected':
+            raise ValueError(result['error'])
+        return {**context, **result, **single, 'assetIp':asset.get('ip'), 'changes':diff,
+                'backup':entry.get('backup', '')}
 
     def application_file_context(self, identifier):
         if not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', identifier):
@@ -3250,6 +3388,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200,service.application_files(payload))
             elif self.path=='/api/settings/container-info':
                 return self.json(200,service.container_information(payload))
+            elif self.path=='/api/nginx/route-target/preview':
+                return self.json(200,service.nginx_route_target_preview(payload))
+            elif self.path=='/api/nginx/route-target/apply':
+                return self.json(200,service.nginx_route_target_apply(payload))
             elif self.path=='/api/settings/topology':service.generate_topology()
             elif self.path=='/api/settings/sync':service.start('sync')
             elif self.path.startswith('/api/settings/sync/'):

@@ -112,8 +112,24 @@ runtime() {
     fi
     OTHER_APP_ARGS=()
     OTHER_JVM_ARGS=()
+    EXTRA_JVM_ARGS=()
+    MANAGED_NACOS_ARGS=()
+    RUNTIME_PROFILE=
     if [[ $environment == SIMULATION ]]; then unset SIMULATION_TEST_XMS; fi
     source "$startup"
+    if [[ $environment != PRODUCT && -n ${THEONE_JDK21_RUNTIME_OPTIONS:-} ]]; then
+        local options option_xss option_opens
+        local -a entries=() option_app option_jvm option_extra option_nacos
+        options=$(printf '%s' "$THEONE_JDK21_RUNTIME_OPTIONS" | base64 -d) || return 1
+        mapfile -t entries <<< "$options"
+        parse_runtime_options "${entries[@]}" || return 1
+        XSS=${option_xss:-${XSS:-}}
+        if [[ -n $option_opens ]]; then ADD_OPENS=${option_opens# }; fi
+        OTHER_APP_ARGS+=("${option_app[@]+"${option_app[@]}"}")
+        OTHER_JVM_ARGS+=("${option_jvm[@]+"${option_jvm[@]}"}")
+        EXTRA_JVM_ARGS+=("${option_extra[@]+"${option_extra[@]}"}")
+        MANAGED_NACOS_ARGS=("${option_nacos[@]+"${option_nacos[@]}"}")
+    fi
     if [[ $environment == PRODUCT ]]; then configured_xms=${configured_xms:-${XMS:-}}; fi
     if [[ $environment == SIMULATION ]]; then configured_xms=${THEONE_JDK21_XMS:-${SIMULATION_TEST_XMS:-}}; fi
     XMX=${configured_xmx:-${XMX:-}}
@@ -369,29 +385,50 @@ write_runtime_arguments() {
     fi
 }
 
-install_product() (
-    local run=${1:?missing execution ID} selected_port=${2:?missing production port}
-    local selected_context=$3 xms=$4 xmx=$5
-    shift 5
-    [[ $run =~ ^[1-9][0-9]{0,17}$ && $selected_port =~ ^[1-9][0-9]{0,4}$ && $selected_port -le 65535 ]]
-    [[ $selected_context =~ ^(/[A-Za-z0-9_.-]+)*$ ]]
-    [[ -z $xms ]] || heap_bytes "$xms" >/dev/null
-    [[ -z $xmx ]] || heap_bytes "$xmx" >/dev/null
-    local arg option name key xss= module opens= args="--server.port=$selected_port --server.servlet.context-path=$selected_context"
+valid_extra_jvm_property() {
+    local token=$1 name=${1%%=*} value=${1#*=} lower=${1,,}
+    [[ ! $lower =~ password|passwd|secret|token|credential|(api|private)[_-]?key|authorization ]] || return 1
+    case $name in
+        -Dfile.encoding) [[ $value == UTF-8 ]] ;;
+        -Duser.timezone) [[ $value == Asia/Shanghai ]] ;;
+        -Djava.security.egd) [[ $value == file:/dev/./urandom ]] ;;
+        -DLOG_HOME|-Dcatalina.base|-Dcatalina.home|-Djava.io.tmpdir)
+            [[ $value =~ ^/opt/([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$ && $value != */../* && $value != */.. ]] ;;
+        -Danchor.domainName) [[ $value =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ;;
+        -Djava.awt.headless) [[ $value == true || $value == false ]] ;;
+        -Dspring.cloud.inetutils.preferred-networks) [[ $value =~ ^[A-Za-z0-9._:/,-]+$ ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+parse_runtime_options() {
+    local arg option name key module
     local collector=0
-    local -a other_app=() other_jvm=()
-    local -A app_names=() jvm_names=()
+    option_xss= option_opens=
+    option_app=() option_jvm=() option_extra=() option_nacos=()
+    local -A app_names=() jvm_names=() extra_names=()
     for arg; do
         case $arg in
             --jvm-xss=*)
-                [[ -z $xss ]]
-                xss=${arg#*=}
-                [[ $xss =~ ^[1-9][0-9]{0,8}[kKmM]$ ]]
+                [[ -z $option_xss && ${arg#*=} =~ ^[1-9][0-9]{0,8}[kKmM]$ ]] || return 1
+                option_xss=${arg#*=}
                 ;;
             --jvm-add-opens=*)
                 module=${arg#*=}
-                [[ $module =~ ^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+=ALL-UNNAMED$ ]]
-                opens+=" --add-opens $module"
+                [[ $module =~ ^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+=ALL-UNNAMED$ ]] || return 1
+                option_opens+=" --add-opens $module"
+                ;;
+            --jvm-extra=*)
+                option=${arg#*=}
+                name=${option%%=*}
+                valid_extra_jvm_property "$option" && [[ -z ${extra_names[$name]:-} ]] ||
+                    { echo 'extraJvmOpts 含不支持或重复的系统属性、路径或疑似凭据' >&2; return 1; }
+                extra_names[$name]=1
+                option_extra+=("$option")
+                ;;
+            --runtime-profile=*)
+                [[ $environment == SIMULATION && ( $arg == --runtime-profile=test || $arg == --runtime-profile=uat ) ]] || return 1
+                RUNTIME_PROFILE=${arg#*=}
                 ;;
             --app-property=*)
                 option=${arg#*=}
@@ -401,7 +438,7 @@ install_product() (
                 key=${key//[_.-]/}
                 [[ -z ${app_names[$key]:-} ]] || { echo 'other-app-params 存在重复参数' >&2; exit 1; }
                 app_names[$key]=1
-                other_app+=("--$option")
+                option_app+=("--$option")
                 ;;
             --jvm-xx=*)
                 option=${arg#*=}
@@ -414,14 +451,28 @@ install_product() (
                     (( collector == 0 )) || { echo 'other-jvm-params 只能显式启用一种垃圾收集器' >&2; exit 1; }
                     collector=1
                 fi
-                other_jvm+=("-XX:$option")
+                option_jvm+=("-XX:$option")
                 ;;
             *)
-                [[ $arg =~ ^--spring\.cloud\.nacos\.(config|discovery)\.(server-addr|namespace|group)=[A-Za-z0-9._:/,-]+$ ]]
-                args+=" $arg"
+                [[ $arg =~ ^--spring\.cloud\.nacos\.(config|discovery)\.(server-addr|namespace|group)=[A-Za-z0-9._:/,-]+$ ]] || return 1
+                option_nacos+=("$arg")
                 ;;
         esac
     done
+}
+
+install_product() (
+    local run=${1:?missing execution ID} selected_port=${2:?missing production port}
+    local selected_context=$3 xms=$4 xmx=$5
+    shift 5
+    [[ $run =~ ^[1-9][0-9]{0,17}$ && $selected_port =~ ^[1-9][0-9]{0,4}$ && $selected_port -le 65535 ]]
+    [[ $selected_context =~ ^(/[A-Za-z0-9_.-]+)*$ ]]
+    [[ -z $xms ]] || heap_bytes "$xms" >/dev/null
+    [[ -z $xmx ]] || heap_bytes "$xmx" >/dev/null
+    local arg option_xss option_opens args="--server.port=$selected_port --server.servlet.context-path=$selected_context"
+    local -a option_app option_jvm option_extra option_nacos
+    parse_runtime_options "$@"
+    for arg in "${option_nacos[@]+"${option_nacos[@]}"}"; do args+=" $arg"; done
 
     local settings=$template_root/$app stage config_dir dir file
     local state=$home/.theone-jdk21-runs run_dir=$home/.theone-jdk21-runs/$run
@@ -451,11 +502,12 @@ install_product() (
             write_runtime_java_home
             [[ -z $xms ]] || printf 'XMS=%s\n' "$xms"
             [[ -z $xmx ]] || printf 'XMX=%s\n' "$xmx"
-            [[ -z $xss ]] || printf 'XSS=%s\n' "$xss"
-            [[ -z $opens ]] || printf 'ADD_OPENS=%q\n' "${opens# }"
+            [[ -z $option_xss ]] || printf 'XSS=%s\n' "$option_xss"
+            [[ -z $option_opens ]] || printf 'ADD_OPENS=%q\n' "${option_opens# }"
             printf 'APP_ARGS=%q\n' "$args"
-            write_runtime_arguments OTHER_APP_ARGS "${other_app[@]+"${other_app[@]}"}"
-            write_runtime_arguments OTHER_JVM_ARGS "${other_jvm[@]+"${other_jvm[@]}"}"
+            write_runtime_arguments OTHER_APP_ARGS "${option_app[@]+"${option_app[@]}"}"
+            write_runtime_arguments OTHER_JVM_ARGS "${option_jvm[@]+"${option_jvm[@]}"}"
+            write_runtime_arguments EXTRA_JVM_ARGS "${option_extra[@]+"${option_extra[@]}"}"
         } > "$stage/runtime.env"
     )
     if [[ ! -e $home && ! -L $home ]]; then install_shared_runtime "$stage"; fi
@@ -505,6 +557,9 @@ config_digest() {
         if [[ -n $configured_xms$configured_xmx ]]; then
             # Keep digests readable for prior runs that saved heap overrides with an empty middleware field.
             printf 'Xms=%s\nXmx=%s\nMIDDLEWARE_HOST=\n' "$configured_xms" "$configured_xmx"
+        fi
+        if [[ $environment != PRODUCT && -n ${THEONE_JDK21_RUNTIME_OPTIONS:-} ]]; then
+            printf 'RUNTIME_OPTIONS=%s\n' "$THEONE_JDK21_RUNTIME_OPTIONS"
         fi
     } | sha256sum | cut -d ' ' -f 1
 }
@@ -986,21 +1041,35 @@ jvm_options() {
 start_jvm() {
     local version=$1 selected_profile=$2 deadline attempt=0 arg
     local -a heap=(-Xmx"${XMX:?}")
-    local -a args=() java_options=()
+    local -a args=() java_options=() legacy_extra=()
+    local -A nacos_names=() extra_names=()
     if [[ -n $configured_xms ]]; then heap+=(-Xms"$configured_xms"); fi
-    if [[ $environment == PRODUCT && -n ${XSS:-} ]]; then heap+=(-Xss"$XSS"); fi
+    if [[ -n ${XSS:-} ]]; then heap+=(-Xss"$XSS"); fi
+    for arg in "${MANAGED_NACOS_ARGS[@]+"${MANAGED_NACOS_ARGS[@]}"}"; do
+        nacos_names[${arg%%=*}]=1
+    done
     for arg in $APP_ARGS; do
         if [[ $selected_profile != "$profile" && $arg == --spring.profiles.active=* ]]; then continue; fi
+        if [[ -n ${nacos_names[${arg%%=*}]:-} ]]; then continue; fi
         args+=("$arg")
     done
     if [[ $selected_profile != "$profile" ]]; then args+=("--spring.profiles.active=$selected_profile"); fi
+    args+=("${MANAGED_NACOS_ARGS[@]+"${MANAGED_NACOS_ARGS[@]}"}")
     args+=("${OTHER_APP_ARGS[@]+"${OTHER_APP_ARGS[@]}"}")
     jvm_options
+    for arg in "${EXTRA_JVM_ARGS[@]+"${EXTRA_JVM_ARGS[@]}"}"; do
+        extra_names[${arg%%=*}]=1
+    done
+    for arg in "-DLOG_HOME=${LOG_HOME:-$LOG_DIR}" -Dfile.encoding=UTF-8 \
+               -Duser.timezone=Asia/Shanghai -Djava.security.egd=file:/dev/./urandom; do
+        if [[ -z ${extra_names[${arg%%=*}]:-} ]]; then java_options+=("$arg"); fi
+    done
+    local legacy_options=${EXTRA_OPTS:-}
+    read -r -a legacy_extra <<< "${legacy_options//$'\n'/ }"
     echo "启动 $app，Spring profile=$selected_profile，部署环境=$environment"
     setsid nohup "$JAVA21_HOME/bin/java" "${heap[@]}" "${java_options[@]}" \
-        -DLOG_HOME="${LOG_HOME:-$LOG_DIR}" \
-        -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai -Djava.security.egd=file:/dev/./urandom \
-        ${ADD_OPENS:-} ${NET_OPTS:-} ${EXTRA_OPTS:-} -jar "$launch_jar" "${args[@]}" \
+        ${ADD_OPENS:-} ${NET_OPTS:-} "${legacy_extra[@]+"${legacy_extra[@]}"}" \
+        "${EXTRA_JVM_ARGS[@]+"${EXTRA_JVM_ARGS[@]}"}" -jar "$launch_jar" "${args[@]}" \
         >> "$LOG_DIR/stdout.log" 2>&1 < /dev/null 9>&- &
     echo "$!" > "$home/app.pid"
     deadline=$((SECONDS + 240))
@@ -1015,10 +1084,22 @@ start_jvm() {
 
 start_release() {
     local version=$1 archive=$home/releases/$1.jar log=$LOG_DIR/stdout.log offset=0 pid uat_status=0
-    local external_config=0
+    local external_config=0 arg tmp
     install -d "$LOG_DIR" "$HEAP_DIR" "${LOG_HOME:-$LOG_DIR}" || return 1
+    for arg in "${EXTRA_JVM_ARGS[@]+"${EXTRA_JVM_ARGS[@]}"}"; do
+        [[ $arg == -Djava.io.tmpdir=* ]] || continue
+        tmp=${arg#*=}
+        if [[ ! -d $tmp && $tmp == "/opt/apache-tomcat-$app/temp" ]] && protected "${tmp%/*}"; then
+            mkdir -m 0700 -- "$tmp" || return 1
+        fi
+        [[ -d $tmp && -w $tmp ]] || { echo 'java.io.tmpdir 目录不存在或不可写' >&2; return 1; }
+    done
     port_free && activate_release "$version" || return 1
     cd "$home" || return 1
+    if [[ -n ${RUNTIME_PROFILE:-} ]]; then
+        start_jvm "$version" "$RUNTIME_PROFILE"
+        return
+    fi
     if [[ $environment != SIMULATION ]] || ! profile_declared "$archive" test; then
         start_jvm "$version" "$profile"
         return

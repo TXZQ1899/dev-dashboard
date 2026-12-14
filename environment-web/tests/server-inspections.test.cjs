@@ -11,6 +11,7 @@ function evaluate(file,requireModule=()=>{}) {
  return sandbox.exports;
 }
 const lib=evaluate('lib/server-processes.ts');
+const upstreamConfig=evaluate('lib/nginx-upstream-config.ts');
 const xlsx=evaluate('lib/xlsx.ts',id=>id==='fflate'?require('fflate'):undefined);
 const processExport=evaluate('lib/server-process-export.ts',id=>id==='./xlsx'?xlsx:id==='./server-processes'?lib:undefined);
 const overviewLib=evaluate('lib/jumpserver-overview.ts',()=>({isLocalDatacenterIp:()=>false}));
@@ -23,6 +24,7 @@ function render(assets,options={}) {
  // 之后是 ServerDetails：routeQuery, webappQuery, routeIndex, files, filesBusy, filesError；最后是提权弹窗的 method 选择与 password 输入。
  const state=[options.login||'can_login',options.query||'',options.duration||'all',options.env||'all',options.owner||'all',options.page||1,options.size||25,options.sort||{field:'ip',dir:'asc'},options.expanded||{},options.selected||'',options.procSort||{},options.procQuery||{},options.inspect||{},options.pwTarget||null,options.pwBusy||false,options.pwError||'',options.commandDialog||null,now,
   options.routeQuery||'',options.webappQuery||'',typeof options.routeIndex==='number'?options.routeIndex:-1,options.files||null,false,'','',options.pwMethod||'su',''];
+ if(options.openRouteTarget)state.splice(24,0,'','',options.routePreview?'preview':'form',false,'',options.routePreview||null,null,true,options.routeDrafts||{});
  const requireModule=id=>{
   if(id==='react')return {...React,useEffect:(fn,deps)=>{if(options.runRequestEffect&&deps?.[0]===options.processRequest)fn();},useMemo:f=>f(),useState:initial=>{const i=index++;return [i<state.length?state[i]:typeof initial==='function'?initial():initial,value=>options.changes?.push([i,value])];}};
   if(id==='@/components/use-server-inspect')return evaluate('components/use-server-inspect.tsx',requireModule);
@@ -33,6 +35,7 @@ function render(assets,options={}) {
   if(id==='@/lib/server-process-export-associations')return {buildExportAssociations:()=>({instance:()=>undefined,match:()=>undefined})};
   if(id==='@/lib/ecs')return {instances:[]};
   if(id==='@/lib/jumpserver-overview')return overviewLib;
+  if(id==='@/lib/nginx-upstream-config')return upstreamConfig;
   if(id==='@/lib/process-comparison')return {
     ipSpecSummary:ip=>ip==='10.0.0.2'?'2C 4G':'',
     ipDeployEnvironments:(ip)=>options.ipEnvs&&options.ipEnvs[ip]?options.ipEnvs[ip]:[],
@@ -46,7 +49,7 @@ function render(assets,options={}) {
   if(id==='@/lib/inventory')return {apps:[],envs:['TEST','SIMULATION','PRODUCT'],shortLabels:{TEST:'测试',SIMULATION:'仿真',PRODUCT:'生产'},labels:{TEST:'测试环境',SIMULATION:'仿真环境',PRODUCT:'生产环境'}};
   if(id==='@/lib/datetime')return datetimeLib;
   if(id==='@/lib/datacenter-networks')return {isLocalDatacenterIp:ip=>/^10\.58\.(1|9|10|140)\./.test(String(ip).trim())};
-  if(id==='@/components/ui/input')return {Input:()=>null};
+  if(id==='@/components/ui/input')return {Input:props=>options.openRouteTarget?React.createElement('input',props):null};
   if(id==='@/components/ui/button')return {Button:(props)=>React.createElement('button',props)};
   if(id==='@/components/application-check-link')return {ApplicationCheckLink:(props)=>React.createElement('a',{className:'check-link'},`检测上下游:${props.asset}:${props.pid}`)};
   if(id==='@/components/ip-meta-cell')return {IpMetaCell:(props)=>React.createElement('span',{className:'ip-meta-cell-stub'},'IPMETA ',React.createElement('code',null,props.ip),' ',React.createElement('small',null,props.hostName||props.ip),React.createElement('span',{className:'ip-meta-chips'},props.leadingChip,React.createElement('span',null,'环境标签'),React.createElement('span',null,'机房标签')))};
@@ -641,13 +644,48 @@ test('snapshots without route source fall back to the only collected config, nev
  assert.match(multi,/重新采集后可自动关联/);
 });
 test('clicking a route locates and highlights its location block in the raw config',()=>{
- const content=['server {','  listen 443;','  location /fotour {','    proxy_pass http://up;','  }','  location /other {','    return 404;','  }','}'].join('\n');
- const routes=[{domains:['example.com'],listen:['443 ssl'],uri:'/fotour',directive:'proxy_pass',target:'http://up',upstream:'up',file:'/etc/nginx/conf.d/app.conf',backends:[{host:'10.0.0.1',port:'8080',resolution:'ip'}]}];
+ const content=['server {','  listen 443;','  location /fotour {','    proxy_pass http://10.0.0.1:8080;','  }','  location /other {','    return 404;','  }','}'].join('\n');
+ const routes=[{domains:['example.com'],listen:['443 ssl'],uri:'/fotour',directive:'proxy_pass',target:'http://10.0.0.1:8080',upstream:'10.0.0.1:8080',file:'/etc/nginx/conf.d/app.conf',backends:[{host:'10.0.0.1',port:'8080',resolution:'ip'}]}];
  const files=[{path:'/etc/nginx/conf.d/app.conf',instance:'/usr/sbin/nginx',content,base64:'',bytes:content.length}];
  const html=render([{...asset,inspection:{...inspection,nginxRoutes:routes,configurationCount:1}}],{selected:'a',routeIndex:0,files});
+ assert.match(html,/下载原始文件<\/button><div class="contents"><button[^>]*>修改转发目标<\/button><\/div><\/div>/);
+ assert.ok(html.indexOf('修改转发目标')<html.indexOf('nginx-location-line'),'编辑入口位于滚动的配置预览之前');
  assert.match(html,/已定位到该 URI 的配置块：第 3–5 行/);
  assert.equal((html.match(/nginx-location-line/g)||[]).length,3,'仅 /fotour 块的三行被高亮');
  assert.ok(html.includes('location /other'),'未命中的块仍完整展示');
+});
+test('expanded named upstream shows the member editor and its separate definition file',()=>{
+ const instance='/proc/123/exe';
+ const routeFile='/etc/nginx/conf.d/dolphin.conf';
+ const definitionFile='/etc/nginx/upstreams/dpopen.conf';
+ const route={domains:['example.com'],listen:['80'],uri:'/dolphin-open/',context:'http',directive:'proxy_pass',
+  target:'http://dpopen',upstream:'dpopen',instance,file:routeFile,
+  backends:['10.0.0.1','10.0.0.2','10.0.0.6'].map(host=>({host,port:'8080',resolution:'ip'}))};
+ const files=[{path:routeFile,instance,content:'location /dolphin-open/ {\n proxy_pass http://dpopen;\n}'},
+  {path:definitionFile,instance,content:'upstream dpopen {\n server 10.0.0.1:8080 weight=100;\n server 10.0.0.2:8080 weight=100;\n server 10.0.0.6:8080 weight=50;\n}'}];
+ const assets=[{...asset,inspection:{...inspection,nginxRoutes:[route],configurationCount:2}}];
+ const html=render(assets,{selected:'a',routeIndex:0,files});
+ assert.match(html,/修改 upstream 成员<\/button><p[^>]*><code>dpopen<\/code> · <code>\/etc\/nginx\/upstreams\/dpopen\.conf<\/code>/);
+ assert.doesNotMatch(html,/该路由后端不唯一/);
+ const form=render(assets,{selected:'a',routeIndex:0,files,openRouteTarget:true,
+  routeDrafts:{'10.0.0.6:8080':{host:'10.0.0.6',port:'8080',remove:true}}});
+ assert.match(form,/aria-label="10\.0\.0\.1:8080 的新 IP"/);
+ assert.match(form,/aria-label="10\.0\.0\.2:8080 的新 IP"/);
+ assert.match(form,/<input[^>]*aria-label="10\.0\.0\.6:8080 的新 IP"[^>]*disabled/);
+ assert.match(form,/<input[^>]*aria-label="移除成员 10\.0\.0\.6:8080"[^>]*checked/);
+ assert.equal((form.match(/>预览变更<\/button>/g)||[]).length,1);
+ const preview=render(assets,{selected:'a',routeIndex:0,files,openRouteTarget:true,routePreview:{conf:definitionFile,
+  changes:[{line:2,old:'server 10.0.0.1:8080;',new:'server 10.0.0.3:8080;'},{line:3,old:'server 10.0.0.2:8080;',new:'server 10.0.0.4:8080;'},
+   {line:4,old:'server 10.0.0.6:8080;',new:null}],
+  backupPrefix:definitionFile+'.bak.',relatedRoutes:[]}});
+ assert.match(preview,/第 2 行\s+- server 10\.0\.0\.1:8080;\s+\+ server 10\.0\.0\.3:8080;/);
+ assert.match(preview,/第 3 行\s+- server 10\.0\.0\.2:8080;\s+\+ server 10\.0\.0\.4:8080;/);
+ assert.match(preview,/将替换 2 个成员，移除 1 个成员/);
+ assert.match(preview,/第 4 行（移除成员）\s+- server 10\.0\.0\.6:8080;\s+将创建备份/);
+ assert.equal((preview.match(/>确认提交 3 项变更并 reload<\/button>/g)||[]).length,1);
+ const unavailable=render(assets,{selected:'a',routeIndex:0,files:[files[0],{...files[1],instance:'/proc/456/exe'}]});
+ assert.match(unavailable,/未在同一 Nginx 实例的采集归档中找到 upstream 定义/);
+ assert.doesNotMatch(unavailable,/修改 upstream 成员<\/button>/);
 });
 test('findLocationBlock anchors the location block by uri with modifiers and nesting',()=>{
  const content=['server {','  location   ^~   /api {','    proxy_pass http://up;','    if ($arg_x) {','      return 403;','    }','  }','  location /api-extra {','    return 404;','  }','}'].join('\n');

@@ -8,7 +8,7 @@ import { formatBeijingTime } from '@/lib/datetime';
 import { loadNginxArchive } from '@/lib/nginx-config-cache';
 import { findUpstreamDefinitions, type UpstreamDefinition } from '@/lib/nginx-upstream-config';
 import { directHostnameBackend, httpProxyTarget } from '@/lib/topology/nginx-proxy-target';
-import { visibleRequestPaths } from '@/lib/topology/request-path-display';
+import { groupKongRequestPaths, isKongProxyEndpoint, requestStepKey, visibleRequestPaths } from '@/lib/topology/request-path-display';
 
 type Kind = 'domain' | 'application' | 'host';
 type Mode = 'chain' | 'paths' | 'request' | 'nginx';
@@ -161,6 +161,7 @@ type RequestStep = {
   confidence: string;
   evidence: Evidence[];
   warnings: string[];
+  configurationKey?: string;
 };
 type RequestNode = NodeRef & {
   identity?: Record<string, unknown>;
@@ -770,7 +771,9 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
       Array.isArray(addresses) && addresses.some(address => ['*', '0.0.0.0', '::', '[::]', ip].includes(address)) &&
       endpoint.evidence?.some(e => e.source === 'jumpserver' && e.reference?.includes('inspection.appPorts')) ? 1 : 0;
   };
-  const primary = [...request.paths].sort((a, b) => {
+  const visible = visibleRequestPaths(request.paths);
+  const candidatePaths = groupKongRequestPaths(visible);
+  const primary = visible.map(entry => entry.path).sort((a, b) => {
     if (b.steps.length !== a.steps.length) return b.steps.length - a.steps.length;
     const processDifference = processEvidenceCount(b) - processEvidenceCount(a);
     if (processDifference) return processDifference;
@@ -778,8 +781,8 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
     return (rank[b.confidence] ?? 0) - (rank[a.confidence] ?? 0);
   })[0];
 
-  const candidatePaths = visibleRequestPaths(request.paths);
-  const hiddenPathCount = request.paths.length - candidatePaths.length;
+  const primaryGroup = candidatePaths.find(entry => entry.paths.some(path => path === primary));
+  const hiddenPathCount = request.paths.length - visible.length;
   const statusLabel = REQUEST_STATUS_LABELS[request.status] ?? request.status;
   const stopNode = primary && !primary.terminalNodeId && primary.stoppedAt ? nodeMap.get(primary.stoppedAt) : null;
 
@@ -800,6 +803,17 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
   };
   const hostLabel = (node: RequestNode | undefined) =>
     (node?.attributes?.jumpserver as { hostname?: string } | undefined)?.hostname ?? ipOf(node);
+  // Endpoint labels are `IP:port:protocol`; a trailing `:unknown` protocol is
+  // noise for operators, so only meaningful protocols are displayed.
+  const displayLabel = (node: RequestNode | undefined) => {
+    if (!node) return '?';
+    const label = node.label ?? node.id;
+    return node.type === 'ENDPOINT' ? label.replace(/:unknown$/, '') : label;
+  };
+  const endpointLabel = (id: string) => {
+    const node = nodeById(id);
+    return node?.type === 'ENDPOINT' ? `${ipOf(node)}${portOf(node)}` : id.replace(/^endpoint:(.*):[^:]+$/, '$1');
+  };
 
   const steps = primary?.steps ?? [];
   const find = (predicate: (s: RequestStep) => boolean) => steps.find(predicate);
@@ -816,6 +830,8 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
   const nginxUpstreams = steps.flatMap((step, index) => step.rule === 'nginx:upstream' && primary?.nodes[index]?.type === 'UPSTREAM' ? [primary.nodes[index]] : []);
   const nginxBackendStep = nginxSteps.find(s => s.rule === 'nginx:backend' || s.rule === 'nginx:backend-derived');
   const kongStep = steps.find(s => s.resolver === 'KongResolver' && s.rule === 'kong:targets');
+  const kongGateways = [...new Set(primaryGroup?.paths.flatMap(path => path.steps
+    .filter(step => step.resolver === 'KongResolver' && step.rule === 'kong:targets').flatMap(step => step.inputNodeIds)))];
   const deploySteps = steps.filter(s => s.resolver === 'DeploymentResolver');
   const repoStep = steps.find(s => s.resolver === 'RepositoryResolver');
 
@@ -830,7 +846,7 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
           <div>
             <h2>
               <Route size={17} /> 请求链路{' '}
-              {request.paths.length > 1 && <span className="count-pill">{request.paths.length} 条路径，已取最远</span>}
+              {candidatePaths.length > 1 && <span className="count-pill">{candidatePaths.length} 条候选路径，已取最远</span>}
             </h2>
             <p>
               <code>{input}</code>
@@ -850,25 +866,87 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
         )}
       </section>
 
-      {primary && (
-        <section className="panel">
-          <h2>完整转发顺序</h2>
-          <ol className="mt-2 list-decimal pl-5 text-sm space-y-1">
-            {primary.steps.map((step, index) => {
-              const reached = primary.nodes[index];
-              if (!reached) return null;
-              const labels: Record<string, string> = { DNSResolver: 'DNS', WafResolver: 'WAF', NatResolver: 'NAT', ClbResolver: 'CLB', NginxResolver: 'Nginx', KongResolver: 'Kong', DeploymentResolver: '部署 / 应用', RepositoryResolver: '代码仓库' };
-              const description = reached.type === 'NGINX_ROUTE'
-                ? `${((reached.identity?.domains as string[]) ?? []).join(', ')} ${str(reached.identity?.uri, '/')} → ${str(reached.identity?.target, '')}`
-                : reached.label ?? reached.id;
-              const upstreamRoute = reached.type === 'UPSTREAM' && step.resolver === 'NginxResolver'
-                ? primary.nodes[index - 1] : undefined;
-              const label = step.rule === 'dns:private-record' ? 'DNS · PrivateZone' : labels[step.resolver] ?? step.resolver;
-              return <li key={`${index}-${reached.id}`}><strong>{label}</strong> · {description}{reached.type === 'NGINX_ROUTE' && <NginxRouteFiles node={reached}/>} {step.resolver === 'KongResolver' && step.warnings[0] ? `· ${step.warnings[0]}` : ''} ({confidenceLabel(step.confidence)}){reached.type === 'UPSTREAM' && step.resolver === 'NginxResolver' && <NginxUpstreamConfig route={upstreamRoute} upstream={reached}/>}</li>;
+      {primary && (() => {
+        const renderStepItem = (path: RequestPath, index: number, members: RequestPath[]) => {
+          const step = path.steps[index];
+          const reached = path.nodes[index];
+          if (!reached || !step) return null;
+          const labels: Record<string, string> = { DNSResolver: 'DNS', WafResolver: 'WAF', NatResolver: 'NAT', ClbResolver: 'CLB', NginxResolver: 'Nginx', KongResolver: 'Kong', DeploymentResolver: '部署 / 应用', RepositoryResolver: '代码仓库' };
+          const description = reached.type === 'NGINX_ROUTE'
+            ? `${((reached.identity?.domains as string[]) ?? []).join(', ')} ${str(reached.identity?.uri, '/')} → ${str(reached.identity?.target, '')}`
+            : displayLabel(reached);
+          // CLB backend steps fan out to load-balanced candidates; the primary
+          // path only carries the branch it followed, but the step records
+          // every backend endpoint kept — show them all.
+          const clbBackends = step.resolver === 'ClbResolver' && (step.rule === 'clb:backend' || step.rule === 'clb:backend-synthesized')
+            ? step.outputNodeIds.map(id => nodeMap.get(id)).filter((node): node is RequestNode => Boolean(node))
+            : [];
+          const gateway = step.rule !== 'kong:targets' && isKongProxyEndpoint(reached);
+          const gatewayOutputs = gateway ? step.outputNodeIds.filter(id => {
+            const node = nodeById(id);
+            return node && isKongProxyEndpoint(node);
+          }) : [];
+          const deployments = reached.type === 'DEPLOYMENT' ? [...new Map(members.map(candidate => {
+            const deployment = candidate.nodes[index];
+            return [deployment.id, deployment];
+          })).values()] : [];
+          let shownDescription = description;
+          if (gateway) shownDescription = (gatewayOutputs.length ? gatewayOutputs : [reached.id]).map(endpointLabel).join('、');
+          else if (step.rule === 'kong:targets') shownDescription = [...new Set(step.outputNodeIds.map(endpointLabel))].join('、');
+          else if (deployments.length > 1) {
+            const others = deployments.filter(node => node.id !== reached.id);
+            shownDescription = deployments.every(node => node.identity?.deployId)
+              ? [description, ...others.map(node => str(node.identity?.deployId))].join('、')
+              : deployments.map(displayLabel).join('、');
+          }
+          else if (clbBackends.length > 1) shownDescription = clbBackends.map(displayLabel).join('、');
+          const upstreamRoute = reached.type === 'UPSTREAM' && step.resolver === 'NginxResolver'
+            ? path.nodes[index - 1] : undefined;
+          const bareHost = step.rule === 'nginx:host' && !path.steps[index + 1]?.rule.startsWith('nginx:route');
+          const label = gateway ? 'Kong 网关' : bareHost ? '主机' : step.rule === 'dns:private-record' ? 'DNS · PrivateZone' : labels[step.resolver] ?? step.resolver;
+          return <li key={`${index}-${reached.id}`}><strong>{label}</strong> · {shownDescription}{reached.type === 'NGINX_ROUTE' && <NginxRouteFiles node={reached}/>} {step.resolver === 'KongResolver' && step.warnings[0] ? `· ${step.warnings[0]}` : ''} ({confidenceLabel(step.confidence)}){reached.type === 'UPSTREAM' && step.resolver === 'NginxResolver' && <NginxUpstreamConfig route={upstreamRoute} upstream={reached}/>}</li>;
+        };
+        // Sibling branches share a step prefix with the primary path and then
+        // diverge (e.g. load-balanced CLB backends, each host running its own
+        // Nginx config). Their tails are listed after the primary order so
+        // per-host config differences stay visible.
+        const branchCandidates = candidatePaths
+          .filter(entry => entry !== primaryGroup)
+          .map(({ path, paths }, order) => {
+            let prefix = 0;
+            while (prefix < primary.steps.length && prefix < path.steps.length && requestStepKey(primary.steps[prefix]) === requestStepKey(path.steps[prefix])) prefix++;
+            return { path, paths, prefix, order, tail: path.steps.slice(prefix).map(requestStepKey).join(' ; ') };
+          })
+          .filter(entry => entry.prefix < entry.path.steps.length)
+          .sort((a, b) => (b.path.steps.length - b.prefix) - (a.path.steps.length - a.prefix) || a.order - b.order);
+        // Drop branches whose tail duplicates or is covered by a longer branch.
+        const branches: typeof branchCandidates = [];
+        for (const entry of branchCandidates) {
+          if (branches.some(kept => kept.tail === entry.tail || kept.tail.startsWith(`${entry.tail} ; `))) continue;
+          branches.push(entry);
+        }
+        return (
+          <section className="panel">
+            <h2>完整转发顺序</h2>
+            <ol className="mt-2 list-decimal pl-5 text-sm space-y-1">
+              {primary.steps.map((_, index) => renderStepItem(primary, index, primaryGroup?.paths ?? [primary]))}
+            </ol>
+            {branches.map(({ path, paths, prefix }) => {
+              const entry = path.nodes[prefix];
+              const divergentKong = path.steps[prefix]?.rule === 'kong:targets';
+              const via = divergentKong ? endpointLabel(path.steps[prefix].inputNodeIds[0]) : displayLabel(entry);
+              return (
+                <div key={`branch-${prefix}-${path.nodes.map(node => node.id).join('>')}`}>
+                  <p className="settings-hint mt-3">分支路径 · 与主路径在第 {prefix} 步后分叉（经 {via}）</p>
+                  <ol className="mt-1 list-decimal pl-5 text-sm space-y-1">
+                    {path.steps.slice(prefix).map((_, i) => renderStepItem(path, prefix + i, paths))}
+                  </ol>
+                </div>
+              );
             })}
-          </ol>
-        </section>
-      )}
+          </section>
+        );
+      })()}
 
       {candidatePaths.length > 1 && (
         <section className="panel">
@@ -876,10 +954,15 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
           {hiddenPathCount > 0 && <p className="settings-hint">已隐藏 {hiddenPathCount} 条被完整应用路径覆盖的重复部分路径；原始查询结果未改变。</p>}
           <p className="settings-hint">进程监听仅证明采集时端口被监听，不能单独证明流量实际经过该端口或应用归属。</p>
           <ul className="mt-2 list-disc pl-5 text-sm">
-            {candidatePaths.map(({ path, index }) => {
-              const endpoint = [...path.nodes].reverse().find(node => node.type === 'ENDPOINT');
+            {candidatePaths.map(({ path, paths, index }) => {
+              const endpoints = [...new Set(paths.flatMap(candidate => {
+                const endpoint = candidate.nodes.findLast(node => node.type === 'ENDPOINT');
+                return endpoint ? [displayLabel(endpoint)] : [];
+              }))];
               const app = [...path.nodes].reverse().find(node => node.type === 'APPLICATION');
-              return <li key={index}>路径 {index + 1} · {REQUEST_STATUS_LABELS[path.status] ?? path.status} · {endpoint?.label ?? '端点未知'} · {app?.label ?? '应用未确认'} · {processEvidenceCount(path) ? '此端点有进程监听证据' : '此端点无匹配进程监听证据'}</li>;
+              const reason = path.reason && (REQUEST_STOP_REASONS[path.reason] ?? path.reason);
+              const observation = paths.some(processEvidenceCount) ? '有进程监听证据' : '无匹配进程监听证据';
+              return <li key={index}>{REQUEST_STATUS_LABELS[path.status] ?? path.status} · {endpoints.join('、') || '端点未知'} · {app?.label ?? reason ?? '应用未确认'} · {paths.length === 1 && '此端点'}{observation}</li>;
             })}
           </ul>
         </section>
@@ -922,7 +1005,7 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
               const clbStep = clbSteps.find(s => s.rule === 'clb:endpoint-ip');
               const listenerStep = clbSteps.find(s => s.rule === 'clb:listener');
               const groupStep = clbSteps.find(s => s.rule === 'clb:default-group' || s.rule === 'clb:rule');
-              const backendStep = clbSteps.find(s => s.rule === 'clb:backend');
+              const backendStep = clbSteps.find(s => s.rule === 'clb:backend' || s.rule === 'clb:backend-synthesized');
               return (
                 <>
                   {clbStep && out0(clbStep) && <p>CLB {out0(clbStep)!.label ?? out0(clbStep)!.id}</p>}
@@ -932,9 +1015,16 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
                   {groupStep && out0(groupStep) && (
                     <p>→ {str(out0(groupStep)!.identity?.serverGroupId, out0(groupStep)!.label ?? '?')}{groupStep.rule === 'clb:default-group' ? ' (默认服务器组)' : ''}</p>
                   )}
-                  {backendStep && out0(backendStep) && (
-                    <p>→ <code>{ipOf(out0(backendStep))}{portOf(out0(backendStep))}</code></p>
-                  )}
+                  {backendStep && (() => {
+                    const backends = backendStep.outputNodeIds
+                      .map(id => nodeMap.get(id))
+                      .filter((node): node is RequestNode => Boolean(node));
+                    return backends.length > 0 ? (
+                      <p>→ {backends.map((node, i) => (
+                        <span key={node.id}>{i > 0 && '、'}<code>{ipOf(node)}{portOf(node)}</code></span>
+                      ))}</p>
+                    ) : null;
+                  })()}
                   {groupStep?.warnings.find(w => w.includes('No rule on listener') || w.includes('falling back')) && (
                     <p className="text-yellow-600">⚠ {groupStep.warnings.find(w => w.includes('No rule on listener') || w.includes('falling back'))}</p>
                   )}
@@ -988,9 +1078,9 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
         <section className="panel">
           <h2>Kong 网关转发</h2>
           <div className="text-sm space-y-1">
-            <p>代理端点 <code>{ipOf(in0(kongStep))}{portOf(in0(kongStep))}</code> · Admin <code>{ipOf(in0(kongStep))}:8001</code></p>
+            <p>代理端点 <code>{kongGateways.map(endpointLabel).join('、')}</code></p>
             {kongStep.warnings.map(w => <p key={w}>{w}</p>)}
-            {kongStep.outputNodeIds.map(id => { const target = nodeById(id); return target ? <p key={id}>→ <code>{ipOf(target)}{portOf(target)}</code></p> : null; })}
+            <p>→ <code>{[...new Set(kongStep.outputNodeIds.map(endpointLabel))].join('、')}</code></p>
           </div>
         </section>
       )}
@@ -1000,7 +1090,7 @@ function RequestView({ request, topology }: { request: RequestPayload['result'];
         <section className="panel">
           <h2>⑤ 后端落点</h2>
           <div className="text-sm space-y-1">
-            {nginxBackendStep && out0(nginxBackendStep) && (
+            {!kongStep && nginxBackendStep && out0(nginxBackendStep) && (
               <p>→ <code>{ipOf(out0(nginxBackendStep))}{portOf(out0(nginxBackendStep))}</code></p>
             )}
             {deploySteps.flatMap(s => s.outputNodeIds).map(id => {

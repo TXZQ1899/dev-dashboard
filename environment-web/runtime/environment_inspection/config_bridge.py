@@ -15,6 +15,7 @@ from application_config.endpoints import parse_config
 def classify(key, kind):
     key = key.lower()
     if 'dubbo' in key and any(part in key for part in ('registry', 'registries', 'register')): return 'Dubbo 注册中心'
+    if 'xxl' in key and 'admin' in key: return 'XXL-Job 调度中心'
     if 'zookeeper' in key or 'zookeeper' in kind.lower(): return 'ZooKeeper'
     if 'eureka' in key: return 'Eureka 注册中心'
     if 'nacos' in key: return 'Nacos'
@@ -88,11 +89,62 @@ def dubbo_declarations(text, file):
             yield {'file':file, 'line':line, 'role':roles[parts[1]], 'name':name}
 
 
+XXL_EXECUTOR_PROPERTIES = {'appname', 'port'}
+
+
+def xxl_declarations(text, file):
+    """Yield explicit XXL-Job binding declarations from properties/YAML and executor beans."""
+    text = re.sub(r'<!--.*?-->', lambda m: '\n' * m[0].count('\n'), text, flags=re.S)
+
+    def clean(value):
+        value = ' '.join(str(value).split())
+        return value[:300] if re.fullmatch(r'[\w.$:/,{}[\]-]{1,300}', value) else ''
+
+    for bean in re.finditer(r'<bean\b[^>]*class="[^"]*XxlJob(?:Spring)?Executor[^"]*"[^>]*>(.*?)</bean>', text, re.S | re.I):
+        line = text.count('\n', 0, bean.start()) + 1
+        for prop in re.finditer(r'<property\b([^<>]*)>', bean[1], re.I):
+            attrs = {m[1].lower(): m[3] for m in re.finditer(r'\b([\w-]+)\s*=\s*(["\'])(.*?)\2', prop[1], re.S)}
+            name = attrs.get('name', '').lower()
+            value = clean(attrs.get('value', ''))
+            if not value:
+                continue
+            if name == 'adminaddresses':
+                yield {'file':file, 'line':line, 'role':'ADMIN', 'name':'adminAddresses', 'value':value}
+            elif name in XXL_EXECUTOR_PROPERTIES:
+                yield {'file':file, 'line':line, 'role':'EXECUTOR', 'name':name, 'value':value}
+
+    parents = []
+    for line, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.lstrip()
+        prop = re.match(r'([\w.-]+)\s*([:=])\s*([^#]*)', stripped)
+        if not prop:
+            continue
+        indent = len(raw) - len(stripped)
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        key = '.'.join([parent for _, parent in parents] + [prop[1]]).lower()
+        value = prop[3].strip().strip('"\'')
+        if prop[2] == ':' and not value:
+            parents.append((indent, prop[1]))
+        if not key.startswith('xxl.job.'):
+            continue
+        tail = key[len('xxl.job.'):]
+        value = clean(value)
+        if not value:
+            continue
+        if tail == 'admin.addresses':
+            yield {'file':file, 'line':line, 'role':'ADMIN', 'name':'adminAddresses', 'value':value}
+        elif tail == 'executor.appname':
+            yield {'file':file, 'line':line, 'role':'EXECUTOR', 'name':'appname', 'value':value}
+        elif tail == 'executor.port':
+            yield {'file':file, 'line':line, 'role':'EXECUTOR', 'name':'port', 'value':value}
+
+
 def scan(data, app_id, environment, profiles):
-    files=[]; components=[]; urls=[]; evidence=[]; warnings=[]
+    files=[]; components=[]; urls=[]; evidence=[]; warnings=[]; xxl_evidence=[]
     result = {'appId': app_id, 'name': '', 'snapshotVersion': '', 'files': files,
               'components': components, 'urls': urls, 'dubboEvidence': evidence,
-              'warnings': warnings, 'profiles': sorted(profiles)}
+              'xxlJobEvidence': xxl_evidence, 'warnings': warnings, 'profiles': sorted(profiles)}
     root = data/'application-config'
     try:
         folders = [p for p in root.iterdir() if not p.name.startswith('.') and
@@ -190,6 +242,9 @@ def scan(data, app_id, environment, profiles):
                             components.append(row)
                     except ValueError:
                         warnings.append('Dubbo 注册中心地址格式无法解析：'+info['sourcePath']+':'+str(declaration['line']))
+            for declaration in xxl_declarations(text, info['sourcePath']):
+                if declaration not in xxl_evidence:
+                    xxl_evidence.append(declaration)
             for lineno,line in enumerate(lines,1):
                 if line.lstrip().startswith(('#','!','<!--')): continue
                 if '${' in line and re.search(r'registry|register|nacos|eureka|zookeeper|redis|rabbit|kafka|rocketmq|datasource|jdbc',line,re.I) and not re.search(r'password|passwd|secret|token|username',line,re.I):

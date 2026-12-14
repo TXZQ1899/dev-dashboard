@@ -88,21 +88,22 @@ INSERT INTO jdk21_product_parameter_template (prop_name,description) VALUES
     ('cur_app_name', NULL),
     ('appName', NULL),
     ('checkVersion', NULL),
-    ('activeEnv', NULL),
+    ('activeEnv', 'Spring profile。测试为 test，生产为 prod，仿真可选 uat 或 test，仿真留空时自动选择。'),
     ('kongApi', NULL),
     ('kongEnv', NULL),
     ('Xms', 'JDK 21 初始堆大小，例如 2g。'),
     ('Xmx', 'JDK 21 最大堆大小，例如 2g。'),
     ('Xss', 'JVM 线程栈大小，例如 512k。留空使用 JDK 默认值。'),
     ('AddOpens', 'JDK 模块开放，填写 module/package=ALL-UNNAMED，多个条目以逗号分隔。'),
-    ('spring.cloud.nacos.config.server-addr', '生产 Nacos 配置中心地址。'),
-    ('spring.cloud.nacos.config.namespace', '生产 Nacos 配置中心命名空间。'),
-    ('spring.cloud.nacos.config.group', '生产 Nacos 配置中心分组。'),
-    ('spring.cloud.nacos.discovery.server-addr', '生产 Nacos 服务注册中心地址。'),
-    ('spring.cloud.nacos.discovery.namespace', '生产 Nacos 服务注册命名空间。'),
-    ('spring.cloud.nacos.discovery.group', '生产 Nacos 服务注册分组。'),
+    ('spring.cloud.nacos.config.server-addr', 'Nacos 配置中心地址。'),
+    ('spring.cloud.nacos.config.namespace', 'Nacos 配置中心命名空间。'),
+    ('spring.cloud.nacos.config.group', 'Nacos 配置中心分组。'),
+    ('spring.cloud.nacos.discovery.server-addr', 'Nacos 服务注册中心地址。'),
+    ('spring.cloud.nacos.discovery.namespace', 'Nacos 服务注册命名空间。'),
+    ('spring.cloud.nacos.discovery.group', 'Nacos 服务注册分组。'),
     ('other-app-params', '附加 Spring Boot 参数，填写 name=value，多个条目用中英文逗号分隔。'),
-    ('other-jvm-params', '附加 JVM GC 和 Heap Dump 参数，填写 +UseG1GC 或 MaxRAMPercentage=50.0 等，多个条目用中英文逗号分隔。');
+    ('other-jvm-params', '附加 JVM GC 和 Heap Dump 参数，填写 +UseG1GC 或 MaxRAMPercentage=50.0 等，多个条目用中英文逗号分隔。'),
+    ('extraJvmOpts', '支持的 JVM 系统属性，在 -jar 前传入，以空格分隔。支持 LOG_HOME、catalina.base、catalina.home、java.io.tmpdir（/opt 下的路径）、anchor.domainName、spring.cloud.inetutils.preferred-networks、java.awt.headless，以及运行时固定的编码、时区和随机源。');
 
 UPDATE jdk21_product_parameter_template
 SET default_value=CASE prop_name

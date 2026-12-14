@@ -10,13 +10,14 @@ import { IpMetaCell } from '@/components/ip-meta-cell';
 import { loginClass } from '@/lib/jumpserver-overview';
 import { instances } from '@/lib/ecs';
 
-import { processType, processTypes, durations, processRows, filterProcesses, hideOperationalProcess, jvmMemory, matchesProcessQuery, matchesServerQuery, formatDuration, paginate, locationHint, findLocationBlock, isMiddlewareProcess, formatCommand, COMMAND_COLLAPSE_THRESHOLD, type Asset, type Inspection, type ProcessRow, type ProcessType, type Duration } from '@/lib/server-processes';
+import { processType, processTypes, durations, processRows, filterProcesses, hideOperationalProcess, jvmMemory, matchesProcessQuery, matchesServerQuery, formatDuration, paginate, locationHint, findLocationBlock, isMiddlewareProcess, formatCommand, COMMAND_COLLAPSE_THRESHOLD, type Asset, type Inspection, type ProcessRow, type ProcessType, type Duration, type Route } from '@/lib/server-processes';
 import { ipSpecSummary, tomcatInstanceName, tomcatProcessApp, jarBusinessName, jarProcessApp, ipDeployEnvironments, appDeployEnvironments } from '@/lib/process-comparison';
 import { apps, envs, shortLabels, labels, type Env } from '@/lib/inventory';
 import { isLocalDatacenterIp } from '@/lib/datacenter-networks';
 import { formatBeijingTime } from '@/lib/datetime';
 import { createServerProcessWorkbook, serverProcessExportRows } from '@/lib/server-process-export';
 import { buildExportAssociations } from '@/lib/server-process-export-associations';
+import { findUpstreamDefinitions } from '@/lib/nginx-upstream-config';
 type ConfigFile = { path: string; instance: string; content: string; base64: string; bytes: number };
 const statuses: Record<string,string> = {complete:'采集完整',partial:'采集不完整',failed:'采集失败',not_collected:'未采集',not_running:'未发现运行中的 Nginx',unknown:'无法确认',sudo_password_error:'sudo 密码错误，Nginx 未采集',sudo_unavailable:'sudo 不可用，Nginx 未采集'};
 const webappStatuses: Record<string,string> = {complete:'采集完整',partial:'采集不完整',failed:'采集失败',not_collected:'未采集',absent:'目录不存在'};
@@ -84,7 +85,8 @@ function downloadConfigFile(asset: Asset, file: ConfigFile) {
   const link=document.createElement('a');link.href=url;link.download=asset.ip+'-'+file.path.split('/').pop();link.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
-function ConfigFileContent({asset, file, uri}: {asset: Asset; file: ConfigFile; uri?: string}) {
+function ConfigFileContent({asset, file, route, files}: {asset: Asset; file: ConfigFile; route: Route; files: ConfigFile[]}) {
+  const uri=route.uri;
   // 按 URI 在原始配置文本中定位对应 location 块，渲染时高亮并在挂载后滚动到该行。
   const block=uri?findLocationBlock(file.content,uri):null;
   const boxRef=useRef<HTMLPreElement>(null);
@@ -98,12 +100,158 @@ function ConfigFileContent({asset, file, uri}: {asset: Asset; file: ConfigFile; 
   const missNote=!block&&uri?(uri==='(TCP/UDP)'?'该路由为四层 stream 转发，没有 location 块。':uri==='/'?'该路由由 server 级默认配置处理，未找到显式 location 块。':`未在原始配置中找到 ${uri} 对应的 location 块。`):'';
   return <div className="space-y-2">
     <p className="text-xs break-all text-muted-foreground">来源配置文件：<code>{file.path}</code> · {file.instance} · {file.bytes} 字节</p>
-    <button className="border rounded p-2" onClick={()=>downloadConfigFile(asset,file)}>下载原始文件</button>
+    <div className="flex flex-wrap items-center gap-2">
+      <button className="border rounded p-2 text-sm" onClick={()=>downloadConfigFile(asset,file)}>下载原始文件</button>
+      <RouteTargetEditor asset={asset} route={route} files={files}/>
+    </div>
     {block&&<p className="text-xs text-muted-foreground">已定位到该 URI 的配置块：第 {block.start+1}–{block.end+1} 行，已高亮。</p>}
     {!!missNote&&<p className="text-xs text-muted-foreground">{missNote}</p>}
     <pre ref={boxRef} className="relative overflow-auto max-h-96 bg-muted rounded p-3 text-xs whitespace-pre">{lines.map((line,i)=>
       <span key={i} ref={block&&i===block.start?lineRef:undefined} className={block&&i>=block.start&&i<=block.end?'nginx-location-line':''}>{line}{'\n'}</span>)}
     </pre>
+  </div>;
+}
+// "修改转发目标"入口是否可用；不可用时返回给用户看的原因。
+function routeModifyBlockReason(route: Route): string {
+  if(route.directive!=='proxy_pass')return '仅支持 proxy_pass 路由';
+  if(route.backends.length!==1)return '该路由后端不唯一，暂不支持在线修改';
+  const backend=route.backends[0];
+  if(backend.resolution==='hostname')return '后端是域名，暂不支持在线修改';
+  if(backend.resolution==='dynamic')return '转发目标含变量，暂不支持在线修改';
+  if(backend.resolution==='unix')return '后端是 Unix socket，暂不支持在线修改';
+  if(backend.resolution!=='ip')return '后端不是直连 IP:端口，暂不支持在线修改';
+  return '';
+}
+type TargetChange={line:number;old:string;new:string|null;oldSha256:string};
+type TargetFields={host:string;port:string;remove?:boolean};
+type TargetPreview={conf:string;changes:TargetChange[];backupPrefix:string;previewToken:string;request:Record<string,unknown>;
+  relatedRoutes:{uri:string;domains:string[];listen:string[];directive:string}[]};
+type TargetResult={status:'reloaded'|'test_failed'|'reload_failed'|'restore_failed'|'unknown';testOutput:string;reloadOutput?:string;error?:string;backup?:string};
+function RouteTargetEditor({asset, route, files}: {asset: Asset; route: Route; files: ConfigFile[]}) {
+  const [host,setHost]=useState('');
+  const [port,setPort]=useState('');
+  const [stage,setStage]=useState<'form'|'preview'|'result'>('form');
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [preview,setPreview]=useState<TargetPreview|null>(null);
+  const [result,setResult]=useState<TargetResult|null>(null);
+  const [open,setOpen]=useState(false);
+  const [drafts,setDrafts]=useState<Record<string,TargetFields>>({});
+  const authority=route.target.match(/^https?:\/\/([A-Za-z0-9_][A-Za-z0-9_.-]*)(?:\/|$)/)?.[1];
+  const upstream=route.directive==='proxy_pass'&&authority===route.upstream&&authority&&!/\$/.test(route.target)
+    &&!/^\d+(?:\.\d+){3}$/.test(authority)?authority:'';
+  const definitions=useMemo(()=>findUpstreamDefinitions(files,route.instance||'',upstream),[files,route.instance,upstream]);
+  const definition=definitions.length===1?definitions[0]:null;
+  const endpoints=route.backends.filter(backend=>backend.resolution==='ip'&&backend.port&&/^\d+(?:\.\d+){3}$/.test(backend.host))
+    .map(backend=>`${backend.host}:${backend.port}`);
+  const members=endpoints.filter(endpoint=>endpoints.indexOf(endpoint)===endpoints.lastIndexOf(endpoint));
+  function memberFields(endpoint: string): TargetFields {
+    const [originalHost,originalPort]=endpoint.split(':');
+    return drafts[endpoint]??{host:originalHost,port:originalPort};
+  }
+  let reason='';
+  if(route.context==='stream')reason='仅支持 HTTP 反向代理路由';
+  else if(definitions.length>1)reason='命名 upstream 的来源文件不唯一';
+  else if(definition)reason=members.length?'':'没有可唯一选择的 IPv4 成员';
+  else if(upstream&&endpoints.length)reason='未在同一 Nginx 实例的采集归档中找到 upstream 定义';
+  else reason=routeModifyBlockReason(route);
+  if(reason||!route.file)return <p className="text-xs text-muted-foreground">修改转发目标：{reason||'未记录来源配置文件，请重新采集'}</p>;
+  async function call(path: string, body: Record<string, unknown>) {
+    const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const data=await response.json() as Record<string, unknown>;
+    if(!response.ok)throw new Error((data.error as string)||'请求失败');
+    return data;
+  }
+  async function runPreview() {
+    const targets: (TargetFields&{member:string})[]=definition?members.map(member=>({member,...memberFields(member)}))
+      .filter(target=>target.remove||`${target.host.trim()}:${target.port.trim()}`!==target.member):[{member:'',host,port}];
+    if(!targets.length){setError('请至少修改一个 upstream 成员');return;}
+    for(const target of targets) {
+      if(target.remove)continue;
+      const label=target.member?`${target.member}：`:'';
+      if(!/^\d{1,3}(\.\d{1,3}){3}$/.test(target.host.trim())){setError(label+'请输入合法的 IPv4 地址');return;}
+      const portNumber=Number(target.port);
+      if(!/^\d+$/.test(target.port.trim())||portNumber<1||portNumber>65535){setError(label+'端口必须是 1-65535 的整数');return;}
+    }
+    const edits=targets.map(target=>target.remove?{member:target.member,operation:'remove'}:
+      {member:target.member,newHost:target.host.trim(),newPort:Number(target.port)});
+    const request={asset:asset.id,conf:route.file,uri:route.uri,
+      ...(definition?{memberEdits:edits}:{newHost:host.trim(),newPort:Number(port)})};
+    setBusy(true);setError('');
+    try {
+      const data=await call('/api/nginx/route-target/preview',request);
+      setPreview({...data,request} as unknown as TargetPreview);setStage('preview');
+    } catch(e) {setError(e instanceof Error?e.message:'预览失败');} finally {setBusy(false);}
+  }
+  async function runApply() {
+    if(!preview)return;
+    setBusy(true);setError('');
+    try {
+      const data=await call('/api/nginx/route-target/apply',{...preview.request,previewToken:preview.previewToken,
+        ...('memberEdits' in preview.request?{}:{oldSha256:preview.changes[0].oldSha256})});
+      setResult(data as unknown as TargetResult);setStage('result');
+    } catch(e) {setError(e instanceof Error?e.message:'执行失败');} finally {setBusy(false);}
+  }
+  function reset() {setStage('form');setPreview(null);setResult(null);setError('');}
+  const removals=preview?.changes.filter(change=>change.new===null).length||0;
+  const statusText: Record<TargetResult['status'],string>={reloaded:'已请求 Nginx reload',test_failed:'校验失败，已自动还原',reload_failed:'配置已写入但 reload 失败',restore_failed:'校验失败且自动还原失败',unknown:'执行结果待核实'};
+  return <div className={open?'basis-full space-y-2 border-t pt-3':'contents'}>
+    {!open&&<button className="border rounded p-2 text-sm" onClick={()=>setOpen(true)}>{definition?'修改 upstream 成员':'修改转发目标'}</button>}
+    {!open&&definition&&<p className="text-xs text-muted-foreground break-all"><code>{upstream}</code> · <code>{definition.path}</code></p>}
+    {open&&stage==='form'&&<div className="space-y-2">
+      {definition?<>
+        <p className="text-sm font-medium"><code>{route.uri}</code> 引用 <code>{upstream}</code>，成员定义在 <code className="break-all">{definition.path}</code></p>
+        <p className="text-xs text-muted-foreground">可在同一批次替换地址或勾选移除。确认后一次写入，通过校验后统一 reload。</p>
+        {members.map(endpoint=>{
+          const fields=memberFields(endpoint);
+          return <div className="flex flex-wrap items-center gap-2" key={endpoint}>
+            <code className="min-w-40 text-sm">{endpoint}</code>
+            <Input className="max-w-[180px]" type="text" aria-label={`${endpoint} 的新 IP`} value={fields.host} disabled={busy||fields.remove}
+              onChange={e=>setDrafts({...drafts,[endpoint]:{...fields,host:e.target.value}})}/>
+            <Input className="max-w-[120px]" type="text" inputMode="numeric" aria-label={`${endpoint} 的新端口`} value={fields.port} disabled={busy||fields.remove}
+              onChange={e=>setDrafts({...drafts,[endpoint]:{...fields,port:e.target.value}})}/>
+            <label className="inline-flex items-center gap-2 text-sm">
+              <input type="checkbox" aria-label={`移除成员 ${endpoint}`} checked={!!fields.remove} disabled={busy}
+                onChange={e=>setDrafts({...drafts,[endpoint]:{...fields,remove:e.target.checked}})}/>
+              移除
+            </label>
+          </div>;
+        })}
+      </>:<>
+        <p className="text-sm font-medium">修改 {route.uri} 的转发目标（当前 {route.backends[0].host} / {route.backends[0].port||'—'}）</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input className="max-w-[180px]" type="text" aria-label="新的后端 IP" placeholder="新的后端 IP，如 10.179.5.147" value={host} disabled={busy} onChange={e=>setHost(e.target.value)}/>
+          <Input className="max-w-[120px]" type="text" inputMode="numeric" aria-label="新的端口" placeholder="端口，如 8091" value={port} disabled={busy} onChange={e=>setPort(e.target.value)}/>
+        </div>
+      </>}
+      <div className="flex flex-wrap items-center gap-2">
+        <button className="border rounded p-2 text-sm" disabled={busy} onClick={()=>{void runPreview();}}>{busy?'预览中…':'预览变更'}</button>
+        <button className="border rounded p-2 text-sm" disabled={busy} onClick={()=>setOpen(false)}>收起</button>
+      </div>
+      <p className="text-xs text-muted-foreground">提交后先返回差异预览，确认后才写盘执行；nginx -t 校验失败会自动还原备份且不 reload，通过后才 reload。reload 会立即生效该机上所有 Nginx 配置变更（包括其他未发布的修改）；Nginx 进程若重启过，请先「单独重新采集此服务器」。</p>
+    </div>}
+    {open&&stage==='preview'&&preview&&<div className="space-y-2">
+      <p className="text-sm font-medium break-all">变更预览（{preview.conf}）</p>
+      {removals>0&&<p className="text-sm">将替换 {preview.changes.length-removals} 个成员，移除 {removals} 个成员。</p>}
+      <pre className="overflow-auto max-h-60 bg-muted rounded p-3 text-xs"><code>{preview.changes.map(change=>change.new===null
+        ?`第 ${change.line} 行（移除成员）\n- ${change.old}`:`第 ${change.line} 行\n- ${change.old}\n+ ${change.new}`).join('\n\n')}{`\n\n将创建备份：${preview.backupPrefix}<时间戳>.<唯一后缀>`}</code></pre>
+      {definition&&<div className="space-y-1 text-sm">
+        <p className="text-amber-700">修改 <code>{upstream}</code> 的成员会影响引用它的路由。当前磁盘配置中识别到 {preview.relatedRoutes?.length||0} 条静态引用。</p>
+        <ul className="max-h-40 overflow-auto list-disc pl-5">{preview.relatedRoutes?.map((related,i)=><li key={i}>{related.domains.join(', ')||'未配置域名'} · {related.listen.join(', ')||'默认监听'} · <code>{related.uri}</code></li>)}</ul>
+      </div>}
+      <div className="flex gap-2">
+        <button className="border rounded p-2 text-sm font-medium" disabled={busy} onClick={()=>{void runApply();}}>{busy?'执行中…':definition?`确认提交 ${preview.changes.length} 项变更并 reload`:'确认执行（写盘并 reload）'}</button>
+        <button className="border rounded p-2 text-sm" disabled={busy} onClick={reset}>取消</button>
+      </div>
+    </div>}
+    {open&&stage==='result'&&result&&<div className="space-y-2">
+      <p role="status" className={result.status==='reloaded'?'text-sm text-green-700':'text-sm text-red-700'}>{statusText[result.status]}{result.backup?` · 备份：${result.backup}`:''}</p>
+      {result.error&&<p role="alert" className="text-sm text-red-700">{result.error}</p>}
+      {result.testOutput&&<pre className="overflow-auto max-h-60 bg-muted rounded p-3 text-xs">{result.testOutput}</pre>}
+      {result.reloadOutput&&<pre className="overflow-auto max-h-60 bg-muted rounded p-3 text-xs">{result.reloadOutput}</pre>}
+      <button className="border rounded p-2 text-sm" onClick={reset}>返回</button>
+    </div>}
+    {!!error&&<p role="alert" className="text-sm text-red-700">{error}</p>}
   </div>;
 }
 // 配置文件加载状态由 ServerDetails 持有并共享：路由行展开与原始配置列表复用同一次请求。
@@ -223,7 +371,7 @@ function ServerDetails({asset, inspectState, onInspect}: {asset: Asset; inspectS
           {!inspection.configurationCount&&<p className="text-sm">该服务器未采集到 Nginx 配置文件，无法展开原始配置。</p>}
           {!!inspection.configurationCount&&!files&&!filesError&&<button className="border rounded p-2 text-sm" disabled={filesBusy} onClick={loadFiles}>{filesBusy?'读取中…':'查看相关原始配置文件'}</button>}
           {filesError&&<p role="alert" className="text-sm text-red-700">{filesError}</p>}
-          {files&&expandedFile&&<ConfigFileContent asset={asset} file={expandedFile} uri={r.uri}/>}
+          {files&&expandedFile&&<ConfigFileContent asset={asset} file={expandedFile} route={r} files={files}/>}
           {files&&!expandedFile&&<p className="text-sm text-muted-foreground">{r.file?`未在采集到的配置文件中找到 ${r.file}（可能读取失败）`:'该快照未记录这条路由的来源配置文件，且采集到多个配置文件无法确定来源；重新采集后可自动关联'}</p>}
         </td></tr>}
       </Fragment>)}

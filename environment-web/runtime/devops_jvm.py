@@ -102,7 +102,7 @@ class FormParser(HTMLParser):
             self.active = False
 
 
-def parse_form(html, resource):
+def parse_form(html, resource, *, allow_new_rows=False):
     """Parse the DevOps config page and return all rows.
 
     Unlike the previous version this no longer requires ``Xms``/``Xmx`` fields —
@@ -112,8 +112,13 @@ def parse_form(html, resource):
     p = FormParser(); p.feed(html)
     if not p.found or not p.rows: raise ValueError('无法识别 DevOps 配置表单')
     if any(r['sceneResourceId'] != str(resource) for _, r in p.rows): raise ValueError('配置页资源 ID 不一致')
-    ids = [r['sceneResourcePropId'] for _, r in p.rows]
+    ids = [r['sceneResourcePropId'] for _, r in p.rows
+           if not allow_new_rows or r['sceneResourcePropId']]
     if any(not re.fullmatch(r'\d+', v) for v in ids) or len(set(ids)) != len(ids): raise ValueError('配置属性 ID 无效或重复')
+    if allow_new_rows:
+        props = [r['propId'] for _, r in p.rows]
+        if any(not re.fullmatch(r'[1-9]\d*', v) for v in props) or len(set(props)) != len(props):
+            raise ValueError('模板属性 ID 无效或重复')
     return p.rows
 
 

@@ -182,3 +182,125 @@ test('request view renders every upstream and favors the PID-backed backend with
   assert.match(directHtml, /直接代理目标 <code>http:\/\/inner\.example:80<\/code>/);
   assert.equal((directHtml.match(/正在读取配置归档/g) ?? []).length, 1);
 });
+
+test('request view lists every CLB backend endpoint and hides the unknown protocol suffix', () => {
+  const sandbox = { exports: {}, require(id) {
+    if (id === 'react') return React;
+    if (id === 'react/jsx-runtime') return require(id);
+    if (id === 'lucide-react') return new Proxy({}, { get: () => () => null });
+    if (id === '@/lib/datetime') return { formatBeijingTime: value => value };
+    if (id === '@/lib/topology/request-path-display') return require('../lib/topology/request-path-display.ts');
+    if (id === '@/lib/topology/nginx-proxy-target') return require('../lib/topology/nginx-proxy-target.ts');
+    if (id.includes('button')) return { Button: ({ children }) => React.createElement('button', null, children) };
+    if (id.includes('input')) return { Input: () => null };
+    return {};
+  }};
+  const code = fs.readFileSync(SOURCE, 'utf8') + '\nexport { RequestView };\n';
+  vm.runInNewContext(ts.transpileModule(code, {compilerOptions: {target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText, sandbox);
+  const node = (id, type, label, identity) => ({ id, type, label, identity: identity ?? {}, attributes: {}, evidence: [] });
+  const clbStep = (rule, outputNodeIds, inputNodeIds) => ({
+    resolver: 'ClbResolver', rule, inputNodeIds: inputNodeIds ?? [], outputNodeIds,
+    confidence: 'EXACT', warnings: [], evidence: [],
+  });
+  const clb = node('clb:silk', 'CLB', 'silk_slb');
+  const listener = node('clb-listener:silk:https:443', 'CLB_LISTENER', 'silk_slb https/443', { protocol: 'https', port: '443' });
+  const group = node('clb-server-group:silk:default', 'SERVER_GROUP', 'thomascook_CN', { serverGroupId: 'default' });
+  const backend147 = node('endpoint:10.58.6.147:80:unknown', 'ENDPOINT', '10.58.6.147:80:unknown', { ip: '10.58.6.147', port: '80', protocol: 'unknown' });
+  const backend148 = node('endpoint:10.58.6.148:80:unknown', 'ENDPOINT', '10.58.6.148:80:unknown', { ip: '10.58.6.148', port: '80', protocol: 'unknown' });
+  const clbSteps = [
+    clbStep('clb:endpoint-ip', [clb.id]),
+    clbStep('clb:listener', [listener.id], [clb.id]),
+    clbStep('clb:default-group', [group.id], [listener.id]),
+    // The shared backend step records both load-balanced candidates.
+    clbStep('clb:backend', [backend147.id, backend148.id], [group.id]),
+  ];
+  const makeBranch = (backend, hostSuffix, file) => {
+    const host = node(`host:${backend.identity.ip}`, 'HOST', backend.identity.ip, { ip: backend.identity.ip });
+    const route = {
+      id: `route:${hostSuffix}`, type: 'NGINX_ROUTE', label: `route:${hostSuffix}`,
+      identity: { domains: ['silkapi.example.com'], uri: '/order/', target: 'http://orderapiserver/order/' },
+      attributes: { files: [file] }, evidence: [],
+    };
+    const app = node(`app:fotour-orderapi:${hostSuffix}`, 'APPLICATION', 'fotour-orderapi');
+    return {
+      nodes: [clb, listener, group, backend, host, route, app],
+      steps: [
+        ...clbSteps,
+        { resolver: 'NginxResolver', rule: 'nginx:host', inputNodeIds: [backend.id], outputNodeIds: [host.id], confidence: 'EXACT', warnings: [], evidence: [] },
+        { resolver: 'NginxResolver', rule: 'nginx:route', inputNodeIds: [host.id], outputNodeIds: [route.id], confidence: 'EXACT', warnings: [], evidence: [] },
+        { resolver: 'DeploymentResolver', rule: 'deployment:match', inputNodeIds: [route.id], outputNodeIds: [app.id], confidence: 'EXACT', warnings: [], evidence: [] },
+      ],
+      confidence: 'EXACT', status: 'RESOLVED', terminalNodeId: app.id, warnings: [],
+    };
+  };
+  // The engine fans out one path per load-balanced backend; each host may run
+  // a different Nginx config file.
+  const path147 = makeBranch(backend147, '147', '/etc/nginx/conf.d/silkapi_147.conf');
+  const path148 = makeBranch(backend148, '148', '/etc/nginx/conf.d/silkapi_148.conf');
+  const request = { query: { scheme: 'https', host: 'silkapi.example.com', port: 443, path: '/order/booking' }, paths: [path147, path148], status: 'RESOLVED', warnings: [] };
+  const html = renderToStaticMarkup(React.createElement(sandbox.exports.RequestView, { request, topology: { id: 'topology-test', generatedAt: 'now' } }));
+  // Both load-balanced backends appear on the CLB backend line.
+  assert.match(html, /10\.58\.6\.147:80、10\.58\.6\.148:80/);
+  // Both Nginx hosts appear: the primary in the main order, the sibling as a branch.
+  assert.match(html, /Nginx<\/strong> · 10\.58\.6\.147/);
+  assert.match(html, /Nginx<\/strong> · 10\.58\.6\.148/);
+  // Both per-host route config files are visible (configs may differ).
+  assert.match(html, /silkapi_147\.conf/);
+  assert.match(html, /silkapi_148\.conf/);
+  assert.match(html, /分支路径/);
+  // The trailing unknown protocol is stripped from endpoint labels.
+  assert.doesNotMatch(html, /:unknown/);
+});
+
+test('request view groups equivalent Kong outcomes and retains a different gateway configuration', () => {
+  const sandbox = { exports: {}, require(id) {
+    if (id === 'react' || id === 'react/jsx-runtime') return require(id);
+    if (id === 'lucide-react') return new Proxy({}, { get: () => () => null });
+    if (id === '@/lib/datetime') return { formatBeijingTime: value => value };
+    if (id === '@/lib/topology/request-path-display') return require('../lib/topology/request-path-display.ts');
+    if (id === '@/lib/topology/nginx-proxy-target') return require('../lib/topology/nginx-proxy-target.ts');
+    return {};
+  }};
+  const code = fs.readFileSync(SOURCE, 'utf8') + '\nexport { RequestView };\n';
+  vm.runInNewContext(ts.transpileModule(code, {compilerOptions: {target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText, sandbox);
+  const node = (id, type, label, identity = {}) => ({ id, type, label, identity });
+  const endpoint = (ip, port) => node(`endpoint:${ip}:${port}:http`, 'ENDPOINT', `${ip}:${port}:http`, { ip, port, protocol: 'http' });
+  const nginx = node('nginx', 'HOST', '10.179.4.42');
+  const route = node('route', 'NGINX_ROUTE', 'route', { domains: ['apis.example.test'], uri: '/members', target: 'http://kong_servers' });
+  const upstream = node('upstream', 'UPSTREAM', 'kong_servers');
+  const gateways = [endpoint('10.179.4.73', 8000), endpoint('10.179.4.220', 8000)];
+  const targets = [149, 150, 151, 152].map(ip => endpoint(`10.179.5.${ip}`, 7103));
+  const app = node('app', 'APPLICATION', 'uc-online');
+  const repo = node('repo', 'REPOSITORY', 'user-center');
+  const step = (resolver, rule, input, outputs, extra = {}) => ({ resolver, rule, inputNodeIds: input ? [input.id] : [],
+    outputNodeIds: outputs.map(n => n.id), confidence: 'INFERRED', warnings: [], evidence: [], ...extra });
+  const path = (gateway, index, configurationKey = 'same') => {
+    const target = targets[index];
+    const deployId = String(18165 + index);
+    const deploy = node(deployId, 'DEPLOYMENT', `uc-online PRODUCT ${deployId}`, { deployId, env: 'PRODUCT' });
+    return { nodes: [nginx, route, upstream, gateway, target, deploy, app, repo],
+      steps: [step('NginxResolver', 'nginx:host', null, [nginx]), step('NginxResolver', 'nginx:route', nginx, [route]),
+        step('NginxResolver', 'nginx:upstream', route, [upstream]), step('NginxResolver', 'nginx:backend', upstream, gateways),
+        step('KongResolver', 'kong:targets', gateway, targets, { configurationKey, warnings: ['matched route → service → upstream'] }),
+        step('DeploymentResolver', 'deployment:endpoint:ip-port', target, [deploy]),
+        step('DeploymentResolver', 'deployment:application', deploy, [app]), step('RepositoryResolver', 'repository:built-from', app, [repo])],
+      confidence: 'INFERRED', status: 'RESOLVED', terminalNodeId: repo.id, warnings: [] };
+  };
+  const render = paths => renderToStaticMarkup(React.createElement(sandbox.exports.RequestView, {
+    request: { query: { scheme: 'https', host: 'apis.example.test', port: 443, path: '/members' }, paths, status: 'RESOLVED', warnings: [] },
+    topology: { id: 'topology-test', generatedAt: 'now' },
+  }));
+  const complete = gateways.flatMap(gateway => targets.map((_, index) => path(gateway, index)));
+  const primary = complete[0];
+  const host = node('backend-host', 'HOST', '10.179.5.149');
+  const deadEnd = { ...primary, nodes: [...primary.nodes.slice(0, 5), host],
+    steps: [...primary.steps.slice(0, 5), step('NginxResolver', 'nginx:host', targets[0], [host])],
+    status: 'PARTIAL', terminalNodeId: null, reason: 'no-candidate' };
+  const html = render([...complete, deadEnd]);
+  assert.match(html, /<strong>Kong 网关<\/strong> · 10\.179\.4\.73:8000、10\.179\.4\.220:8000/);
+  assert.match(html, /<strong>Kong<\/strong> · 10\.179\.5\.149:7103、10\.179\.5\.150:7103、10\.179\.5\.151:7103、10\.179\.5\.152:7103/);
+  assert.match(html, /uc-online PRODUCT 18165、18166、18167、18168/);
+  assert.doesNotMatch(html, /分支路径|<strong>Nginx<\/strong> · 10\.179\.(?:4\.(?:73|220)|5\.)/);
+  const different = render([primary, path(gateways[1], 0, 'changed')]);
+  assert.match(different, /分支路径[^<]+经 10\.179\.4\.220:8000/);
+});
