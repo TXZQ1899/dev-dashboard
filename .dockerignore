@@ -1,11 +1,1 @@
 **
-!daily_collection.py
-!export_devops.py
-!export_devops_details.py
-!export_codeup_groups.py
-!check_codeup_access.py
-!export_slb.py
-!export_nat.py
-!export_dms.py
-!fetch_ecs_inventory.py
-!aliyun_openapi.py

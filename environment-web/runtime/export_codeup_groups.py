@@ -20,19 +20,7 @@ PAGE = BASE + "/groups?navKey=all"
 ROOT = Path(__file__).resolve().parent
 NODE = "/Users/vian/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node"
 
-# Excel 生成器位置：宿主机在 environment-web/scripts/，容器内脚本被复制到 /app/runtime/。
-# 找不到时按需在 --json-only 模式使用，Excel 生成会明确报错而不是静默失败。
-def _find_builder():
-    here = Path(__file__).resolve().parent
-    for candidate in (here / "environment-web" / "scripts" / "build_codeup_groups.mjs",
-                      here / "scripts" / "build_codeup_groups.mjs",
-                      here.parent / "environment-web" / "scripts" / "build_codeup_groups.mjs"):
-        if candidate.is_file():
-            return candidate
-    return here / "environment-web" / "scripts" / "build_codeup_groups.mjs"
-
-
-BUILDER = _find_builder()
+BUILDER = Path(__file__).resolve().parent.parent / "scripts" / "build_codeup_groups.mjs"
 
 
 def read_cookie(path):

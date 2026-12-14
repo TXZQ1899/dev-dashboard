@@ -1,6 +1,6 @@
 # 不再声明 `# syntax=docker/dockerfile:1.7`：远端 daemon 只配了 daocloud 镜像，
 # 它不代理 docker/dockerfile 前端镜像（401），会让构建在第一步就失败。
-# 引擎 29.x 的内置 frontend 已支持本文件用到的 cache mount 与具名构建上下文。
+# 引擎 29.x 的内置 frontend 已支持本文件用到的 cache mount。
 
 ARG NODE_IMAGE=node:22-bookworm-slim
 
@@ -83,31 +83,8 @@ ENV NODE_ENV=production \
     MINIFLARE_REGISTRY_PATH=/tmp/miniflare \
     TZ=Asia/Shanghai
 
-# 接受 build.sh 传入的 CACHEBUST；写一个 marker 文件使该层失效，
-# 从而强制后续 COPY --from=collectors 重新拉取最新 collectors 源码，
-# 避免 BuildKit Layer Cache 跳过 collectors 上下文的文件更新。
-ARG CACHEBUST=1
-RUN echo "$CACHEBUST" > /tmp/collectors-cachebust.marker
-
-# 拷贝构建产物
+# 应用与采集器均来自 environment-web。
 COPY --from=build --chown=node:node /app ./
-
-# 拷贝 collectors 脚本
-COPY --from=collectors --chown=node:node \
-    daily_collection.py \
-    export_devops.py \
-    export_devops_details.py \
-    export_codeup_groups.py \
-    check_codeup_access.py \
-    ./runtime/
-
-COPY --from=collectors --chown=node:node \
-    export_slb.py \
-    export_nat.py \
-    export_dms.py \
-    fetch_ecs_inventory.py \
-    aliyun_openapi.py \
-    ./runtime/
 
 # Fresh volumes launch the prebuilt app directly and create runtime.log in /app.
 RUN chown node:node /app

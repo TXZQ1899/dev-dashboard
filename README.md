@@ -238,11 +238,11 @@ env-scope/
 ├── .github/
 │   └── copilot-instructions.md
 ├── environment-web/
+│   ├── runtime/              # Python 服务、采集器及测试
 │   ├── lib/
 │   │   ├── topology/
 │   │   └── ...
 │   └── ...
-├── tests/
 └── ...
 ```
 
@@ -513,42 +513,43 @@ npm run dev
 
 ### 10.2 Python 采集脚本
 
-当前保留多个单项只读导出工具。
+采集器只在 `environment-web/runtime/` 维护。以下示例从仓库根目录执行，凭据文件可通过 `--cookie-file` 指定。
 
 例如 DevOps：
 
 ```bash
-python3 export_devops.py
+python3 environment-web/runtime/export_devops.py
 ```
 
 单应用验证：
 
 ```bash
-python3 export_devops.py --app-id 1913
+python3 environment-web/runtime/export_devops.py --app-id 1913
 ```
 
 Codeup 仓库去重与权限检查：
 
 ```bash
-python3 check_codeup_access.py --input path/to/applications.csv
+python3 environment-web/runtime/check_codeup_access.py --input path/to/applications.csv
 ```
 
 Codeup 代码组导出：
 
 ```bash
-python3 export_codeup_groups.py
+python3 environment-web/runtime/export_codeup_groups.py --cookie-file codeup-cookie.txt
 ```
 
 应用详细运行日志导出：
 
 ```bash
-python3 export_devops_details.py --app-name fosun-aggregation-openapi
+python3 environment-web/runtime/export_devops_details.py --app-name fosun-aggregation-openapi
 ```
 
 ### 10.3 Python 测试
 
 ```bash
-python3 -m unittest discover -s tests -v
+cd environment-web
+python3 -m unittest discover -s runtime -p 'test_collector_*.py' -v
 ```
 
 Topology / Web 相关测试请以当前 `package.json` 与 topology 模块实际提供的命令为准。

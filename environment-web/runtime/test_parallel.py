@@ -1,10 +1,8 @@
 import json
-import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from collect import parallel_collect, collection_failure, install_slot_logs
 from export_devops import ExportError, AuthenticationError, CollectionError
 from urllib.error import HTTPError

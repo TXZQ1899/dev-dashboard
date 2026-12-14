@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # 构建 envscope:local 镜像
-# collectors 上下文指向仓库根目录
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -23,37 +22,8 @@ echo "Using DEBIAN_MIRROR: $DEBIAN_MIRROR"
 echo "Using CACHEBUST:    $CACHEBUST"
 echo "Docker context:     $(docker context show 2>/dev/null || echo 'default')"
 
-# --- 同步 collectors 脚本到 environment-web/runtime/ ---
-# collectors 的真实源在父目录（仓库根），Dockerfile 通过 --build-context collectors=..
-# 把父目录版本拷贝进容器。environment-web/runtime/ 下保留同名副本仅用于本地开发、
-# IDE 跳转与单元测试（aliyun.py / collect.py / test_parallel.py 等会 import 它们）。
-# 为避免「改了副本但容器仍用父目录旧版」的误判，build 前从父目录强制同步最新版。
-# 修改 collectors 时请只编辑父目录下的文件，不要编辑 environment-web/runtime/ 下副本。
-COLLECTORS=(
-  daily_collection.py
-  export_devops.py
-  export_devops_details.py
-  export_codeup_groups.py
-  check_codeup_access.py
-  export_slb.py
-  export_nat.py
-  export_dms.py
-  fetch_ecs_inventory.py
-  aliyun_openapi.py
-)
-ROOT_DIR="$(cd .. && pwd)"
-echo "Syncing collectors from $ROOT_DIR -> runtime/"
-for f in "${COLLECTORS[@]}"; do
-  if [ -f "$ROOT_DIR/$f" ]; then
-    cp -p "$ROOT_DIR/$f" "runtime/$f"
-  else
-    echo "WARNING: $ROOT_DIR/$f not found, runtime/$f not synced" >&2
-  fi
-done
-
 docker build \
   --progress=plain \
-  --build-context collectors=.. \
   --build-arg NODE_IMAGE="$NODE_IMAGE" \
   --build-arg NPM_REGISTRY="$NPM_REGISTRY" \
   --build-arg DEBIAN_MIRROR="$DEBIAN_MIRROR" \
