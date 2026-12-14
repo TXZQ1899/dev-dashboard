@@ -1841,3 +1841,9 @@ WAF 源站按请求协议和配置推断的端口，与同一 JumpServer 资产�
 拓扑可为 TCP 监听端点保留 JumpServer 的 Tomcat 进程证据。同一 IP 必须只有一个资产，端口必须只有一条含唯一 PID 且绑定地址匹配的监听记录，且该 PID 对应的 Tomcat 进程直接持有该端口。进程采集必须完整。`-Dcatalina.base` 的 Tomcat 实例名须与 `-Danchor.domainName` 一致，或在该应用名之后带下划线和纯数字实例编号。证据包括 PID、端口、观察时间及名称匹配依据，省略完整启动命令。
 
 请求解析优先匹配 DevOps 中声明的 IP 和端口。同环境的同端口部署有多个候选时，可用上述证据收窄到唯一同名部署。IP 和端口没有声明匹配时，可用同一证据关联请求环境内同 IP、同名且端口为 `unknown` 的部署。唯一关联标记为 `INFERRED`，多候选保留 `AMBIGUOUS`。原始 DevOps 部署端口保持其采集值。
+
+### 阿里云账单按需采集
+
+在项目根目录执行 `docker --context lenovo exec -i -w /app/runtime envscope-local python3 - legacy-aliyun 2026-12 --collect < environment-web/runtime/aliyun_billing.py`。仅支持 AccessKey。将 --collect 换成 --ecs-only 仅回采指定月份 ECS 明细，换成 --ip 加地址查询当前清单对应实例（查询可用 YYYY）。--dms 仅检查登记云 ID，--link-rds 用已采集前十中的 RDS 实例实时查询网络地址和端口并生成候选。无自动调度。
+
+数据卷 billing/<tenant>/<YYYY-MM>/top.json 或 ecs.json 按文件原子替换，包含 overview、按 ProductName 合计的 top、codes、rows、differences（明细减概览）、account、collectedAt。仅 CNY，PretaxAmount 含负数，不代表摊销成本。ECS 使用较新文件，按租户唯一当前 IP、账号 OwnerID 与 InstanceID 精确匹配，未匹配为未知。年度按当前实例追溯，无历史 IP 归属推断。rds-links.json 记录账单采集时间 billTime、端点、DMS resourceKey 候选和按实例去重的金额，更新 top 后需重新生成。当前端点匹配仅 INFERRED，不证明历史归属。文件含敏感信息，不纳入仓库或公共静态目录。
